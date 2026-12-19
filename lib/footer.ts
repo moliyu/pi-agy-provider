@@ -165,6 +165,8 @@ export interface FooterRenderInput {
   routedModel?: { id: string; thinkingLevel?: string };
   availableProviderCount?: number;
   /** Live or branch-derived agy context tokens (uncached input + cacheRead). */
+  /** Native Antigravity conversation step count (same metric shown in `agy /resume`). */
+  agySteps?: number;
   agyContextTokens?: number;
   /** Active model's context window (fallback when contextUsage is unavailable or stale). */
   modelContextWindow?: number;
@@ -634,6 +636,15 @@ export function renderFooterLines(input: FooterRenderInput): string[] {
   if (sessionLabel) {
     row1Left += theme.fg("dim", " • ") + theme.fg("muted", sessionLabel);
   }
+  if (
+    input.provider === "antigravity" &&
+    typeof input.agySteps === "number" &&
+    Number.isFinite(input.agySteps) &&
+    input.agySteps > 0
+  ) {
+    const stepCount = Math.floor(input.agySteps);
+    row1Left += theme.fg("dim", ` • ${stepCount} ${stepCount === 1 ? "step" : "steps"}`);
+  }
 
   const modelName = input.modelId || "no-model";
   let rightWithoutProvider = theme.fg("accent", modelName);
@@ -716,15 +727,25 @@ export function renderFooterLines(input: FooterRenderInput): string[] {
   };
 
   const { usageTotals, latestCacheHitRate, usingSubscription } = input;
+  const formatStat = (prefixColor: string, prefix: string, value: string): string =>
+    theme.fg(prefixColor, prefix) + theme.fg("muted", value);
   const tokenStatParts: string[] = [];
-  if (usageTotals.input > 0) tokenStatParts.push(`↑${formatFooterTokens(usageTotals.input)}`);
-  if (usageTotals.output > 0) tokenStatParts.push(`↓${formatFooterTokens(usageTotals.output)}`);
-  if (usageTotals.cacheRead > 0) tokenStatParts.push(`R${formatFooterTokens(usageTotals.cacheRead)}`);
-  if (usageTotals.cacheWrite > 0) tokenStatParts.push(`W${formatFooterTokens(usageTotals.cacheWrite)}`);
+  if (usageTotals.input > 0) {
+    tokenStatParts.push(formatStat("mdLink", "↑", formatFooterTokens(usageTotals.input)));
+  }
+  if (usageTotals.output > 0) {
+    tokenStatParts.push(formatStat("warning", "↓", formatFooterTokens(usageTotals.output)));
+  }
+  if (usageTotals.cacheRead > 0) {
+    tokenStatParts.push(formatStat("syntaxVariable", "R", formatFooterTokens(usageTotals.cacheRead)));
+  }
+  if (usageTotals.cacheWrite > 0) {
+    tokenStatParts.push(formatStat("warning", "W", formatFooterTokens(usageTotals.cacheWrite)));
+  }
 
   const cacheHitPart =
     (usageTotals.cacheRead > 0 || usageTotals.cacheWrite > 0) && latestCacheHitRate !== undefined
-      ? `CH${latestCacheHitRate.toFixed(1)}%`
+      ? formatStat("accent", "CH", `${latestCacheHitRate.toFixed(1)}%`)
       : undefined;
 
   const costPart =
@@ -739,10 +760,10 @@ export function renderFooterLines(input: FooterRenderInput): string[] {
     if (tier === "none") return "";
     const parts: string[] = [];
     if (tier === "full" && tokenStatParts.length > 0) {
-      parts.push(theme.fg("dim", tokenStatParts.join(" ")));
+      parts.push(tokenStatParts.join(" "));
     }
     if ((tier === "full" || tier === "compact") && cacheHitPart) {
-      parts.push(theme.fg("dim", cacheHitPart));
+      parts.push(cacheHitPart);
     }
     if (costPart) {
       parts.push(costPart);

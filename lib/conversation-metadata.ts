@@ -164,6 +164,72 @@ export function agyConversationMetadataPath(homeDirectory = os.homedir()): strin
   );
 }
 
+/**
+ * Fast read-only lookup of a conversation's native `agy` step count (same
+ * figure shown in `agy /resume`), using the primary-key index on
+ * `conversations/<id>.db` (`MAX(idx) + 1`) with fallback to
+ * `conversation_summaries.db` (`step_count`). Never writes to WAL.
+ */
+export function readAgyConversationStepCount(
+  conversationId: string | undefined,
+  homeDirectory = os.homedir(),
+): number | undefined {
+  if (!conversationId || !/^[0-9a-f-]{36}$/i.test(conversationId)) return undefined;
+  const baseDir = path.join(homeDirectory, ".gemini", "antigravity-cli");
+
+  const convDbPath = path.join(baseDir, "conversations", `${conversationId}.db`);
+  if (existsSync(convDbPath)) {
+    let db: DatabaseSync | undefined;
+    try {
+      db = new DatabaseSync(convDbPath, { readOnly: true });
+      db.exec("PRAGMA busy_timeout = 150;");
+      const row = db
+        .prepare("SELECT COALESCE(MAX(idx) + 1, 0) AS steps FROM steps")
+        .get() as { steps?: unknown } | undefined;
+      if (typeof row?.steps === "number" && Number.isSafeInteger(row.steps) && row.steps > 0) {
+        return row.steps;
+      }
+    } catch {
+      // Fall back to conversation_summaries.db
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }
+
+  const summariesDbPath = path.join(baseDir, "conversation_summaries.db");
+  if (existsSync(summariesDbPath)) {
+    let db: DatabaseSync | undefined;
+    try {
+      db = new DatabaseSync(summariesDbPath, { readOnly: true });
+      db.exec("PRAGMA busy_timeout = 150;");
+      const row = db
+        .prepare("SELECT step_count FROM conversation_summaries WHERE conversation_id = ?")
+        .get(conversationId) as { step_count?: unknown } | undefined;
+      if (
+        typeof row?.step_count === "number" &&
+        Number.isSafeInteger(row.step_count) &&
+        row.step_count > 0
+      ) {
+        return row.step_count;
+      }
+    } catch {
+      // Best-effort
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }
+
+  return undefined;
+}
+
 function record(value: unknown): Record<string, unknown> | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)

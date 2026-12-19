@@ -175,6 +175,7 @@ import {
   detachAgyConversationBridgeMetadata,
   formatAgyConversationTitle,
   readAgyConversationMetadata,
+  readAgyConversationStepCount,
   renameAgyConversationsForSessionFile,
   resolveAgyConversationSequence,
   scheduleBackgroundPiToolsSweep,
@@ -802,6 +803,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     current: (_activity: AgyActivity) => {},
   };
   liveActivitySink.current = (activity: AgyActivity) => {
+    noteObservedStepFromActivity(activity);
     if (activity.type === "tool_start" || activity.type === "tool_summary") {
       toolSummaries.recordToolStart(activity, mcpConfig.serverName);
       persistToolSummaries();
@@ -815,7 +817,34 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
   const replay = new AgyReplayStore();
   let currentCache = getInitialModelCache();
   let observedContextTokens: number | undefined;
+  let observedNativeSteps: number | undefined = adoptedReload?.observedNativeSteps;
   let persistedConversationKey: string | undefined;
+
+  function refreshObservedNativeSteps(conversationId: string | undefined): void {
+    observedNativeSteps = conversationId ? readAgyConversationStepCount(conversationId) : undefined;
+  }
+
+  function noteObservedStepFromActivity(activity: AgyActivity): void {
+    if (
+      activity.type !== "tool_start" &&
+      activity.type !== "tool_summary" &&
+      activity.type !== "tool_done" &&
+      activity.type !== "tool_error"
+    ) {
+      return;
+    }
+    if (typeof activity.stepId !== "number" || !Number.isSafeInteger(activity.stepId) || activity.stepId < 0) {
+      return;
+    }
+    if ("conversationId" in activity && activity.conversationId && trackedConversationId && activity.conversationId !== trackedConversationId) {
+      return;
+    }
+    const nextSteps = activity.stepId + 1;
+    if (nextSteps > (observedNativeSteps ?? 0)) {
+      observedNativeSteps = nextSteps;
+      requestFooterRender?.();
+    }
+  }
   // Live subagent roster, folded from stream activities since the last
   // conversation reset/restore. In-memory only: agy's own conversation
   // database remains the durable record.
@@ -1187,6 +1216,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
               orchestratorBadge: formatAgyOrchestratorBadge(orchState?.config),
               orchestratorPlannerModelId: orchState?.config?.planner,
               availableProviderCount: footerData.getAvailableProviderCount(),
+              agySteps: model?.provider === "antigravity" ? observedNativeSteps : undefined,
               agyContextTokens: effectiveAgyTokens,
               modelContextWindow: model?.contextWindow,
               contextUsage,
@@ -1409,6 +1439,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     const snapshot = await runAntigravity(runtime, service.snapshot);
     if (!snapshot.conversationId || !snapshot.model || snapshot.cwd !== cwd) return;
     trackedConversationId = snapshot.conversationId;
+    refreshObservedNativeSteps(snapshot.conversationId);
     await syncSessionNameToAgy(ctx, snapshot.conversationId);
     const state: PersistedAgyConversation = {
       version: 1,
@@ -1458,6 +1489,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       return;
     }
     observedContextTokens = undefined;
+    observedNativeSteps = undefined;
     persistedConversationKey = undefined;
   }
 
@@ -2186,6 +2218,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
   }
 
   function handleAgyActivity(activity: AgyActivity): void {
+    noteObservedStepFromActivity(activity);
     if (activity.type === "tool_start" || activity.type === "tool_summary") {
       toolSummaries.recordToolStart(activity, mcpConfig.serverName);
       persistToolSummaries();
@@ -2193,6 +2226,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     if (activity.type === "conversation_fallback") {
       setAgyCompactingUi(false);
       observedContextTokens = undefined;
+      observedNativeSteps = undefined;
       persistedConversationKey = undefined;
       subagentRoster.clear();
       renderAgyStatusWidget(true);
@@ -3125,6 +3159,13 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         }),
       );
       observedContextTokens = compatibleRestore.contextTokens;
+      if (
+        !adoptedWarmReload ||
+        observedNativeSteps === undefined ||
+        previousConversationId !== compatibleRestore.conversationId
+      ) {
+        refreshObservedNativeSteps(compatibleRestore.conversationId);
+      }
       persistedConversationKey = conversationStateKey(compatibleRestore);
       if (nativeForkedState) {
         pi.appendEntry(AGY_CONVERSATION_STATE_ENTRY, nativeForkedState);
@@ -3132,6 +3173,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       await syncSessionNameToAgy(ctx, compatibleRestore.conversationId, sessionEntries);
     } else {
       observedContextTokens = undefined;
+      observedNativeSteps = undefined;
       persistedConversationKey = undefined;
       subagentRoster.clear();
     }
@@ -3189,6 +3231,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
       // again instead of silently resuming stale native history — run the
       // child-process recycle asynchronously so `/model` closes instantaneously.
       observedContextTokens = undefined;
+      observedNativeSteps = undefined;
       persistedConversationKey = undefined;
       const cwd = probeCtx(() => ctx.cwd);
       if (!cwd.stale) {
@@ -3343,8 +3386,14 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
           }),
         );
         observedContextTokens = restoredState.contextTokens;
-      } else if (observedContextTokens === undefined) {
-        observedContextTokens = restoredState.contextTokens;
+        refreshObservedNativeSteps(restoredState.conversationId);
+      } else {
+        if (observedContextTokens === undefined) {
+          observedContextTokens = restoredState.contextTokens;
+        }
+        if (observedNativeSteps === undefined) {
+          refreshObservedNativeSteps(restoredState.conversationId);
+        }
       }
       if (compatibleTreeRestore.needsReanchor) {
         try {
@@ -3545,6 +3594,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         driverMode: stashedDriverMode,
         bridgeEnabled: BRIDGE_ENABLED,
         trackedConversationId: stashedCid,
+        observedNativeSteps,
         titleSyncSnapshot: titleSyncGate.snapshot(),
         liveActivitySink,
         notifyWarningSink,

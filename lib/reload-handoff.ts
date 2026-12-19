@@ -44,6 +44,7 @@ export interface AgyReloadHandoffPayload {
   driverMode: AgyDriverMode;
   bridgeEnabled: boolean;
   trackedConversationId?: string;
+  observedNativeSteps?: number;
   titleSyncSnapshot?: SessionTitleSyncSnapshot;
   liveActivitySink: { current: (activity: AgyActivity) => void };
   notifyWarningSink: { current: (message: string) => void };

@@ -17,6 +17,7 @@ import {
   deleteDisposableAgyConversation,
   detachAgyConversationBridgeMetadata,
   extractAgyConversationIdsFromSessionFile,
+  readAgyConversationStepCount,
   renameAgyConversationsForSessionFile,
   sweepStalePiToolsConversations,
 } from "../lib/conversation-metadata.ts";
@@ -1318,6 +1319,54 @@ test("renderFooterLines renders 2-row footer with agy 300k context bar and filte
   assert.match(lines[1]!, /^\[█+░+\] ~228k\/512k \(45%\) │ ↑3\.5k ↓800 R226k CH98\.7% \$11\.16/);
   assert.match(lines[1]!, /\[42\.0 tok\/s\] pi-tools:on ○ 🐴 ponytail: 🌱 LITE$/);
   assert.equal(lines[1]!.includes("agy context"), false);
+
+  // Prefix symbols (↑, ↓, R, W, CH) use distinct theme colors from their numeric values.
+  const taggedTheme = {
+    fg: (color: string, text: string) => `<${color}>${text}</${color}>`,
+  };
+  const coloredLines = renderFooterLines({
+    width: 400,
+    cwd: "/Users/rongmauhong/Documents/Repo/ragnarok",
+    home: "/Users/rongmauhong",
+    gitBranch: "main",
+    sessionName: "weather",
+    provider: "antigravity",
+    modelId: "gemini-4-neon",
+    agySteps: 543,
+    agyContextTokens: 252_000,
+    usageTotals: { input: 1_400_000, output: 85_000, cacheRead: 13_000_000, cacheWrite: 12_000, cost: 3.999 },
+    latestCacheHitRate: 99.1,
+    theme: taggedTheme,
+  });
+  assert.ok(coloredLines[0]!.includes("<muted>weather</muted><dim> • 543 steps</dim>"));
+  assert.ok(coloredLines[1]!.includes("<mdLink>↑</mdLink><muted>1.4M</muted>"));
+  assert.ok(coloredLines[1]!.includes("<warning>↓</warning><muted>85k</muted>"));
+  assert.ok(coloredLines[1]!.includes("<syntaxVariable>R</syntaxVariable><muted>13M</muted>"));
+  assert.ok(coloredLines[1]!.includes("<warning>W</warning><muted>12k</muted>"));
+  assert.ok(coloredLines[1]!.includes("<accent>CH</accent><muted>99.1%</muted>"));
+
+  const singleStepLines = renderFooterLines({
+    width: 120,
+    cwd: "/Users/rongmauhong/Documents/Repo/ragnarok",
+    home: "/Users/rongmauhong",
+    provider: "antigravity",
+    modelId: "gemini-4-neon",
+    agySteps: 1,
+    usageTotals: snapshot.usageTotals,
+    theme: plainTheme,
+  });
+  assert.ok(singleStepLines[0]!.includes("• 1 step"));
+  const nonAgyStepLines = renderFooterLines({
+    width: 120,
+    cwd: "/Users/rongmauhong/Documents/Repo/ragnarok",
+    home: "/Users/rongmauhong",
+    provider: "kiro",
+    modelId: "claude-opus-5-5",
+    agySteps: 543,
+    usageTotals: snapshot.usageTotals,
+    theme: plainTheme,
+  });
+  assert.equal(nonAgyStepLines[0]!.includes("steps"), false);
 
   // Antigravity Gemini 4 models use the doubled 512k ceiling, Claude 4.6/4.8/5.5 uses 1.0M,
   // and Gemini 3.x models remain on the 300k effective ceiling.
@@ -2649,6 +2698,28 @@ test("stripPiToolInventory strips Pi 1.5.0 <tools>, Pi 1.4.0 <tools>, and legacy
   assert.match(piToolsWrapped, /<session_instructions>/);
   assert.match(piToolsWrapped, /pi__read/);
   assert.doesNotMatch(piToolsWrapped, /- ask_user_question:/);
+});
+
+test("readAgyConversationStepCount reads MAX(idx) + 1 from conversations/<cid>.db and falls back to conversation_summaries.db", async (t) => {
+  const stepTmp = await mkdtemp(path.join(tmpdir(), "agy-steps-test-"));
+  t.after(() => rm(stepTmp, { recursive: true, force: true }));
+  const agyDir = path.join(stepTmp, ".gemini", "antigravity-cli");
+  await mkdir(path.join(agyDir, "conversations"), { recursive: true });
+  const cidConv = "77777777-1111-4111-8111-111111111111";
+  const cidSum = "77777777-2222-4222-8222-222222222222";
+
+  const convDb = new DatabaseSync(path.join(agyDir, "conversations", `${cidConv}.db`));
+  convDb.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY); INSERT INTO steps VALUES (0), (542);");
+  convDb.close();
+
+  const sumDb = new DatabaseSync(path.join(agyDir, "conversation_summaries.db"));
+  sumDb.exec("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, step_count INTEGER);");
+  sumDb.prepare("INSERT INTO conversation_summaries VALUES (?, ?)").run(cidSum, 205);
+  sumDb.close();
+
+  assert.equal(readAgyConversationStepCount(cidConv, stepTmp), 543);
+  assert.equal(readAgyConversationStepCount(cidSum, stepTmp), 205);
+  assert.equal(readAgyConversationStepCount("invalid-id", stepTmp), undefined);
 });
 
 test("renderFooterLines clips long gitBranch/sessionName and keeps model + thinking intact on Row 1", () => {

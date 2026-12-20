@@ -4651,7 +4651,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         );
         if (isBelowRecommendedAgy(binary.version)) {
           lines.push(
-            `binary: WARN agy ${binary.version} < recommended ${RECOMMENDED_AGY_VERSION} (Auto readOnlyHint MCP approval, reduced disk churn, incremental task logs, ACP turnUsage/per-turn fork, login --status/logout, multimodal, HTTP MCP); run \`agy update\`.`,
+            `binary: WARN agy ${binary.version} < recommended ${RECOMMENDED_AGY_VERSION} (macOS Keychain OAuth & ACP resume cwd fixes, multimodal read_file, Auto readOnlyHint MCP approval, reduced disk churn, incremental task logs, HTTP MCP); run \`agy update\`.`,
           );
         }
         const loginStatus = await checkAgyLoginStatus({ binary: binary.binary });

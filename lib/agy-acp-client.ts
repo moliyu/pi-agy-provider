@@ -727,7 +727,7 @@ export function extractAcpQuotaSnapshot(response: AcpPromptResponse): AcpQuotaSn
 }
 
 const ACP_NON_RETRYABLE_QUOTA_RE =
-  /\bRESOURCE_EXHAUSTED\b|\bSPEND_CAP_REACHED\b|\b429\b|rate.?limit|spend.?cap|prepaid|weekly.?(?:quota|limit)|\bquota\b/i;
+  /\bRESOURCE_EXHAUSTED\b|\bSPEND_CAP_REACHED\b|\b429\b|rate.?limit|spend.?cap|prepaid|out of ai credits|weekly.?(?:quota|limit)|\bquota\b/i;
 
 /**
  * agy records an exhausted retry (e.g. `503 No capacity`) as an error step and then ends the

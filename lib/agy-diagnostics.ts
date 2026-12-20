@@ -8,8 +8,8 @@ import which from "which";
 import { killAgyTree, trackAgyChild, untrackAgyChild } from "./agy-children.ts";
 
 export const MIN_AGY_VERSION = "1.1.22";
-/** Soft target: includes Auto mode readOnlyHint MCP auto-approval, deterministic MCP tool sorting, SQLite-first summary persistence (no 1s proto churn), incremental task logs, ACP auto-compact override & per-turn fork fixes, third-party quota classification, turnUsage metadata, multimodal, and HTTP MCP through agy 1.6.0. */
-export const RECOMMENDED_AGY_VERSION = "1.6.0";
+/** Soft target: includes macOS Keychain OAuth refresh retry, ACP resume cwd fix, default multimodal read_file (Office/PDF/audio/video), Auto mode readOnlyHint MCP approval, SQLite-first summary persistence, incremental task logs, ACP turnUsage/per-turn fork, and HTTP MCP through agy 1.6.1. */
+export const RECOMMENDED_AGY_VERSION = "1.6.1";
 export const AGY_UPDATE_STEPS_MIN_VERSION = "1.5.16";
 export const AGY_USAGE_SUBCOMMAND_MIN_VERSION = "1.5.22";
 export const AGY_SYSTEM_PROXY_MIN_VERSION = "1.5.25";

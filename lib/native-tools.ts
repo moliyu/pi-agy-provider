@@ -9,6 +9,7 @@
  * never re-executed — they replay through the display-only `antigravity`
  * wrapper tool instead.
  */
+import path from "node:path";
 import type { JsonObject } from "@earendil-works/pi-ai";
 
 export interface NativeToolCall {
@@ -85,6 +86,35 @@ const END_LINE_KEYS = ["EndLine", "end_line", "endLine"] as const;
 const LIMIT_KEYS = ["limit", "Limit"] as const;
 
 /**
+ * File extensions decoded natively by `agy 1.6.1`'s multimodal `read_file`
+ * (including default windowing without explicit `*Options`), which Pi's
+ * built-in `read` tool (text + jpg/png/gif/webp/bmp) cannot decode cleanly.
+ */
+const AGY_MULTIMODAL_READ_EXTENSIONS = new Set([
+  ".pdf",
+  ".docx",
+  ".doc",
+  ".pptx",
+  ".ppt",
+  ".odt",
+  ".odp",
+  ".xlsx",
+  ".xls",
+  ".ods",
+  ".mp3",
+  ".wav",
+  ".m4a",
+  ".aac",
+  ".ogg",
+  ".opus",
+  ".flac",
+  ".mp4",
+  ".webm",
+  ".heic",
+  ".heif",
+]);
+
+/**
  * Map an agy tool step to a native pi toolCall when re-execution is safe.
  * Returns undefined for everything that must stay on the replay wrapper.
  */
@@ -103,11 +133,11 @@ export function mapAgyToolToNative(tool: string, args: JsonObject): NativeToolCa
       ) {
         return undefined;
       }
-      const path = str(args, [...VIEW_PATH_KEYS]);
+      const filePath = str(args, [...VIEW_PATH_KEYS]);
       const startArg = num(args, [...START_LINE_KEYS]);
       const end = num(args, [...END_LINE_KEYS]);
       const limitArg = num(args, [...LIMIT_KEYS]);
-      if (!path) {
+      if (!filePath || AGY_MULTIMODAL_READ_EXTENSIONS.has(path.extname(filePath).toLowerCase())) {
         return undefined;
       }
       const start = startArg ?? (end !== undefined ? 1 : undefined);
@@ -119,7 +149,7 @@ export function mapAgyToolToNative(tool: string, args: JsonObject): NativeToolCa
       return {
         tool: "read",
         args: {
-          path,
+          path: filePath,
           ...(start === undefined ? {} : { offset: start }),
           ...(limit === undefined ? {} : { limit }),
         },

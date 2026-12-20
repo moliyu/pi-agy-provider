@@ -88,6 +88,126 @@ function pickNum(input: Record<string, unknown>, keys: string[]): number | undef
   return undefined;
 }
 
+/** First defined non-negative finite number among the given keys (allows 0 and fractional FPS). */
+function pickNonNegativeNum(input: Record<string, unknown>, keys: string[]): number | undefined {
+  for (const key of keys) {
+    const value = input[key];
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
+    if (typeof value === "string") {
+      const s = cleanString(value);
+      if (!s) continue;
+      const parsed = Number(s);
+      if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+    }
+  }
+  return undefined;
+}
+
+function pickRecord(
+  input: Record<string, unknown>,
+  keys: string[],
+): Record<string, unknown> | undefined {
+  for (const key of keys) {
+    const value = input[key];
+    if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+      return value as Record<string, unknown>;
+    }
+  }
+  return undefined;
+}
+
+function pickStringList(input: Record<string, unknown>, keys: string[]): string[] | undefined {
+  for (const key of keys) {
+    const value = input[key];
+    if (Array.isArray(value)) {
+      const items = value
+        .filter((item): item is string => typeof item === "string")
+        .map((item) => cleanString(item))
+        .filter(Boolean);
+      if (items.length > 0) return items;
+    }
+  }
+  return undefined;
+}
+
+function formatMediaTimeMs(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const secStr = String(secs).padStart(2, "0");
+  if (hours > 0) {
+    return `${hours}:${String(mins).padStart(2, "0")}:${secStr}`;
+  }
+  return `${mins}:${secStr}`;
+}
+
+function formatReadFileDetails(args: Record<string, unknown>): string[] {
+  const details: string[] = [];
+  const byteOffset = pickNum(args, ["ByteOffset", "byte_offset", "byteOffset"]);
+  if (byteOffset !== undefined) {
+    details.push(`+${byteOffset}B`);
+  }
+
+  const doc = pickRecord(args, ["DocumentOptions", "document_options", "documentOptions"]);
+  if (doc) {
+    const startPage = pickNum(doc, ["StartPage", "start_page", "startPage"]);
+    const endPage = pickNum(doc, ["EndPage", "end_page", "endPage"]);
+    if (startPage !== undefined && endPage !== undefined) {
+      details.push(startPage === endPage ? `p.${startPage}` : `p.${startPage}-${endPage}`);
+    } else if (startPage !== undefined) {
+      details.push(`p.${startPage}+`);
+    } else if (endPage !== undefined) {
+      details.push(`p.<=${endPage}`);
+    }
+    const layers = pickStringList(doc, ["ContentLayers", "content_layers", "contentLayers"]);
+    if (layers) details.push(layers.join("+"));
+    const res = pickArg(doc, ["MediaResolution", "media_resolution", "mediaResolution"]);
+    if (res) details.push(res);
+  }
+
+  const sheet = pickRecord(args, ["SpreadsheetOptions", "spreadsheet_options", "spreadsheetOptions"]);
+  if (sheet) {
+    const sheetIndex = pickNum(sheet, ["SheetIndex", "sheet_index", "sheetIndex"]);
+    if (sheetIndex !== undefined) details.push(`sheet ${sheetIndex}`);
+    const cells = pickArg(sheet, ["VisibleCells", "visible_cells", "visibleCells"]);
+    if (cells) details.push(cells);
+    const layers = pickStringList(sheet, ["ContentLayers", "content_layers", "contentLayers"]);
+    if (layers) details.push(layers.join("+"));
+    const res = pickArg(sheet, ["MediaResolution", "media_resolution", "mediaResolution"]);
+    if (res) details.push(res);
+  }
+
+  const mediaOpts =
+    pickRecord(args, ["VideoOptions", "video_options", "videoOptions"]) ??
+    pickRecord(args, ["AudioOptions", "audio_options", "audioOptions"]);
+  if (mediaOpts) {
+    const startMs = pickNonNegativeNum(mediaOpts, ["StartTime", "start_time", "startTime"]);
+    const endMs = pickNonNegativeNum(mediaOpts, ["EndTime", "end_time", "endTime"]);
+    if (startMs !== undefined && endMs !== undefined) {
+      details.push(`${formatMediaTimeMs(startMs)}-${formatMediaTimeMs(endMs)}`);
+    } else if (startMs !== undefined) {
+      details.push(`${formatMediaTimeMs(startMs)}+`);
+    } else if (endMs !== undefined) {
+      details.push(`..${formatMediaTimeMs(endMs)}`);
+    }
+    const fps = pickNonNegativeNum(mediaOpts, ["FPS", "fps"]);
+    if (fps !== undefined && fps > 0) details.push(`${fps}fps`);
+    const layers = pickStringList(mediaOpts, ["ContentLayers", "content_layers", "contentLayers"]);
+    if (layers) details.push(layers.join("+"));
+    const res = pickArg(mediaOpts, ["MediaResolution", "media_resolution", "mediaResolution"]);
+    if (res) details.push(res);
+  }
+
+  const img = pickRecord(args, ["ImageOptions", "image_options", "imageOptions"]);
+  if (img) {
+    const res = pickArg(img, ["MediaResolution", "media_resolution", "mediaResolution"]);
+    if (res) details.push(res);
+  }
+
+  return details;
+}
+
 /** Shorten an absolute path under the home directory to `~/...` like pi's own renderers. */
 function shortenPath(path: string): string {
   // `os.homedir()` also resolves on Windows, where `$HOME` is unset.
@@ -206,7 +326,9 @@ export function formatAgyCall(
         const e = end ?? (limit !== undefined ? s + limit - 1 : undefined);
         lineText = theme.fg("warning", `:${s}${e !== undefined ? `-${e}` : ""}`);
       }
-      return `${label} ${path(invalid)}${lineText}`;
+      const details = formatReadFileDetails(args);
+      const detailText = details.length > 0 ? ` ${theme.fg("muted", `(${details.join(", ")})`)}` : "";
+      return `${label} ${path(invalid)}${lineText}${detailText}`;
     }
     case "write_to_file":
     case "write_file":

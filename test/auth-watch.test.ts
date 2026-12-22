@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { unwatchFile, watchFile } from "node:fs";
+import { chmod, mkdir, mkdtemp, rename, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -18,6 +19,7 @@ import {
   defaultAgyAuthSignalPaths,
   statAgyAuthSignals,
   touchAgyAuthEpoch,
+  watchAgyAuthSignals,
 } from "../lib/auth-watch.ts";
 import { newTurnOutcome } from "../lib/reducer.ts";
 import { AntigravityRuntime, createAntigravityRuntime } from "../src/runtime.ts";
@@ -88,6 +90,50 @@ test("AgyAuthSignalTracker detects external stat changes without reading file co
     assert.equal(await tracker.detectExternalChange(), false);
   } finally {
     await chmod(tokenFile, 0o600).catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("macOS auth polling tracks missing paths and atomic replacements without disturbing other listeners", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "pi-agy-auth-watch-"));
+  const file = path.join(dir, "new", "auth-epoch");
+  const options = { paths: [file], platform: "darwin", debounceMs: 5 } as const;
+  const replace = async (value: string) => {
+    await writeFile(file + ".tmp", value);
+    await rename(file + ".tmp", file);
+  };
+  let observed = 0;
+  const sibling = () => observed++;
+  // Node shares a stat watcher per path. Register the fast test listener first.
+  watchFile(file, { interval: 25, persistent: false }, sibling);
+  let changes = 0;
+  const onChange = () => changes++;
+  let stop = watchAgyAuthSignals(onChange, options);
+  try {
+    // Wait for the initial missing-file stat before creating the parent directory.
+    await t.waitFor(() => assert.equal(observed, 1));
+    assert.equal(changes, 0);
+    await mkdir(path.dirname(file));
+    await replace("one");
+    await t.waitFor(() => assert.equal(changes, 1));
+    await replace("replacement");
+    await t.waitFor(() => assert.equal(changes, 2));
+    await rm(file);
+    await t.waitFor(() => assert.equal(changes, 3));
+
+    stop();
+    stop();
+    const before = observed;
+    await replace("sibling only");
+    await t.waitFor(() => assert.ok(observed > before));
+    assert.equal(changes, 3);
+
+    stop = watchAgyAuthSignals(onChange, options);
+    await replace("resubscribed");
+    await t.waitFor(() => assert.equal(changes, 4));
+  } finally {
+    stop();
+    unwatchFile(file, sibling);
     await rm(dir, { recursive: true, force: true });
   }
 });

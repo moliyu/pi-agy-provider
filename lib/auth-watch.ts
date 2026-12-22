@@ -9,7 +9,15 @@
  */
 
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { mkdirSync, watch as fsWatch, writeFileSync, type FSWatcher } from "node:fs";
+import {
+  mkdirSync,
+  unwatchFile,
+  watch as fsWatch,
+  watchFile,
+  writeFileSync,
+  type FSWatcher,
+  type Stats,
+} from "node:fs";
 import { stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -73,7 +81,7 @@ export function defaultAgyAuthSignalPaths(
 
 /**
  * Write a credential-free numeric timestamp marker (`<agentDir>/antigravity/auth-epoch`)
- * so sibling Pi tabs wake up via `fs.watch` and recycle warm `agy` processes even when
+ * so sibling Pi tabs detect the change and recycle warm `agy` processes even when
  * an account switch mutates only OS keyring state.
  */
 export function touchAgyAuthEpoch(agentDir: string = getAgentDir()): void {
@@ -159,13 +167,13 @@ export function watchAgyAuthSignals(
   options?: {
     paths?: readonly string[];
     debounceMs?: number;
+    platform?: NodeJS.Platform;
   },
 ): () => void {
-  const signalPaths = options?.paths ?? defaultAgyAuthSignalPaths();
+  const platform = options?.platform ?? process.platform;
+  const signalPaths = options?.paths ?? defaultAgyAuthSignalPaths(os.homedir(), platform);
   const debounceMs = options?.debounceMs ?? 400;
   const watchedFiles = new Set<string>(signalPaths.map((p) => path.resolve(p)));
-  const dirs = new Set<string>(Array.from(watchedFiles, (p) => path.dirname(p)));
-  const watchers: FSWatcher[] = [];
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   const schedule = () => {
@@ -177,6 +185,23 @@ export function watchAgyAuthSignals(
     timer.unref?.();
   };
 
+  // Closing FSEvents can block the main thread for seconds on macOS (#5).
+  if (platform === "darwin") {
+    const changed = (current: Stats, previous: Stats) => {
+      // Ignore the initial ENOENT notification, but keep actual deletions.
+      if (current.nlink || previous.nlink) schedule();
+    };
+    for (const file of watchedFiles) {
+      watchFile(file, { interval: 1_000, persistent: false }, changed);
+    }
+    return () => {
+      if (timer) clearTimeout(timer);
+      for (const file of watchedFiles) unwatchFile(file, changed);
+    };
+  }
+
+  const dirs = new Set<string>(Array.from(watchedFiles, (p) => path.dirname(p)));
+  const watchers: FSWatcher[] = [];
   for (const dir of dirs) {
     try {
       const w = fsWatch(dir, { persistent: false }, (_eventType, filename) => {

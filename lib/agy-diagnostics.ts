@@ -8,8 +8,8 @@ import which from "which";
 import { killAgyTree, trackAgyChild, untrackAgyChild } from "./agy-children.ts";
 
 export const MIN_AGY_VERSION = "1.1.22";
-/** Soft target: includes macOS Keychain OAuth refresh retry, ACP resume cwd fix, default multimodal read_file (Office/PDF/audio/video), Auto mode readOnlyHint MCP approval, SQLite-first summary persistence, incremental task logs, ACP turnUsage/per-turn fork, and HTTP MCP through agy 1.6.1. */
-export const RECOMMENDED_AGY_VERSION = "1.6.1";
+/** Soft target: includes 16x parallel read-only tools, ACP stream-close/useG1Credits/ADC refresh fixes, safer auto-update & worktree creation, improved unavailable-model/TLS error classification, macOS Keychain OAuth retry, multimodal read_file, and HTTP MCP through agy 1.6.3. */
+export const RECOMMENDED_AGY_VERSION = "1.6.3";
 export const AGY_UPDATE_STEPS_MIN_VERSION = "1.5.16";
 export const AGY_USAGE_SUBCOMMAND_MIN_VERSION = "1.5.22";
 export const AGY_SYSTEM_PROXY_MIN_VERSION = "1.5.25";
@@ -778,4 +778,45 @@ export async function runAgyLogoutCommand(options: {
       output: error instanceof Error ? error.message : String(error),
     };
   }
+}
+
+export interface AgyDoctorRow {
+  label: string;
+  value: string;
+}
+
+export interface AgyDoctorSection {
+  title: string;
+  rows: readonly AgyDoctorRow[];
+}
+
+function shortenHomeInText(text: string, homeDir: string): string {
+  const normalized = homeDir.replace(/[\\/]+$/, "");
+  if (!normalized || normalized === "/") return text;
+  return text.split(`${normalized}/`).join("~/").split(`${normalized}\\`).join("~\\");
+}
+
+/** Format grouped `/agy-doctor` sections with aligned labels and `~/` path shortening. */
+export function formatAgyDoctorReport(
+  sections: readonly AgyDoctorSection[],
+  options: { homeDir?: string; title?: string } = {},
+): string {
+  const homeDir = options.homeDir ?? os.homedir();
+  const nonEmpty = sections.filter((section) => section.rows.length > 0);
+  const longestLabel = nonEmpty.reduce(
+    (max, section) =>
+      section.rows.reduce((innerMax, row) => Math.max(innerMax, row.label.length), max),
+    0,
+  );
+  const labelWidth = Math.max(10, longestLabel + 2);
+  const lines: string[] = [options.title ?? "Antigravity Doctor"];
+
+  for (const section of nonEmpty) {
+    lines.push("", `[${section.title}]`);
+    for (const row of section.rows) {
+      const paddedLabel = row.label.length < labelWidth ? row.label.padEnd(labelWidth) : `${row.label} `;
+      lines.push(`  ${paddedLabel}${shortenHomeInText(row.value, homeDir)}`);
+    }
+  }
+  return lines.join("\n");
 }

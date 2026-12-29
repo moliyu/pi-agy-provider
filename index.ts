@@ -5,7 +5,7 @@
 // auto-deny tools that would need a permission prompt otherwise).
 //
 // Commands:
-//   /m              one-shot model consult: /m <opus|sonnet|neon|helium|argon|carbon|hydrogen|orch|flash>[1|2|3|4] <prompt>
+//   /m              one-shot model consult: /m <opus|sonnet|neon|helium|carbon|hydrogen|orch>[1|2|3|4] <prompt>
 //   /boost          toggle Boost multi-agent mode or run a task with orchestration
 //   /teamwork       toggle Teamwork two-phase multi-agent mode or start a project
 //   /grill-me       stress-test a plan or design via frontier-round interviews
@@ -66,12 +66,15 @@ import {
 import {
   checkAgyBinary,
   checkAgyLoginStatus,
+  formatAgyDoctorReport,
   isBelowRecommendedAgy,
   MIN_AGY_VERSION,
   RECOMMENDED_AGY_VERSION,
   runAgyCommand,
   runAgyLogoutCommand,
   supportsAgyUpdateSteps,
+  type AgyDoctorRow,
+  type AgyDoctorSection,
 } from "./lib/agy-diagnostics.ts";
 import {
   normalizeAgyDriverMode,
@@ -4014,8 +4017,10 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         ? undefined
         : resolveOrchestratorRoleModel("executor", executorSpec, currentCache.models);
       if (!/^(?:default|none|-)$/i.test(plannerSpec) && !planner) {
+        const hasArgon = currentCache.models.some((m) => m.id === "gemini-4-argon");
+        const plannerHint = hasArgon ? "neon, carbon, argon, opus" : "neon, carbon, opus";
         ctx.ui.notify(
-          `agy-orchestrator: invalid planner "${plannerSpec}". Eligible planners: neon, carbon, argon, opus (e.g. neon4, opus3).`,
+          `agy-orchestrator: invalid planner "${plannerSpec}". Eligible planners: ${plannerHint} (e.g. neon4, opus3).`,
           "error",
         );
         return;
@@ -4039,14 +4044,15 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
 
   pi.registerCommand("agy-orchestrator", {
     description: "Configure Orchestrator Planner & Executor models and thinking efforts",
-    getArgumentCompletions: (prefix) =>
-      [
+    getArgumentCompletions: (prefix) => {
+      const hasArgon = currentCache.models.some((m) => m.id === "gemini-4-argon");
+      return [
         "status",
         "reset",
         "planner neon4",
         "planner neon3",
         "planner carbon3",
-        "planner argon3",
+        ...(hasArgon ? ["planner argon3"] : []),
         "planner opus3",
         "executor helium4",
         "executor helium3",
@@ -4062,7 +4068,8 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         "opus3 sonnet3",
       ]
         .filter((value) => value.startsWith(prefix))
-        .map((value) => ({ value, label: value })),
+        .map((value) => ({ value, label: value }));
+    },
     handler: handleAgyOrchestratorCommand,
   });
 
@@ -4641,52 +4648,74 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         ctx.ui.notify('agy-doctor: usage "/agy-doctor".', "error");
         return;
       }
-      const lines = ["antigravity doctor"];
+
+      const cliRows: AgyDoctorRow[] = [];
+      const modelRows: AgyDoctorRow[] = [];
+      const driverRows: AgyDoctorRow[] = [];
+      const bridgeSessionRows: AgyDoctorRow[] = [];
+      const storageRows: AgyDoctorRow[] = [];
+
       const binary = await checkAgyBinary({ refresh: true });
       if (binary.ok) {
-        lines.push(
-          `binary: ${binary.binary} (${binary.version}, ${binary.source})`,
-          `binary selection: ${binary.selectionReason ?? "compatible candidate"}`,
-          `minimum: ${MIN_AGY_VERSION}`,
-        );
+        cliRows.push({
+          label: "binary",
+          value: `${binary.binary} (${binary.version} · ${binary.source} · min ${MIN_AGY_VERSION})`,
+        });
+        if (binary.candidates && binary.candidates.length > 1) {
+          cliRows.push({
+            label: "selection",
+            value: binary.selectionReason ?? "compatible candidate",
+          });
+        }
         if (isBelowRecommendedAgy(binary.version)) {
-          lines.push(
-            `binary: WARN agy ${binary.version} < recommended ${RECOMMENDED_AGY_VERSION} (macOS Keychain OAuth & ACP resume cwd fixes, multimodal read_file, Auto readOnlyHint MCP approval, reduced disk churn, incremental task logs, HTTP MCP); run \`agy update\`.`,
-          );
+          cliRows.push({
+            label: "WARN",
+            value: `agy ${binary.version} < recommended ${RECOMMENDED_AGY_VERSION} (16x parallel tools, ACP stream-close/useG1Credits/ADC fixes, clearer model/TLS errors, macOS Keychain OAuth & ACP resume cwd fixes, multimodal read_file, HTTP MCP); run \`agy update\`.`,
+          });
         }
         const loginStatus = await checkAgyLoginStatus({ binary: binary.binary });
         if (loginStatus) {
-          lines.push(
-            loginStatus.signedIn
-              ? `auth: ${loginStatus.email ?? loginStatus.raw}${loginStatus.method ? ` (${loginStatus.method})` : ""}`
-              : `auth: ${loginStatus.raw}`,
-          );
+          cliRows.push({
+            label: "auth",
+            value: loginStatus.signedIn
+              ? `${loginStatus.email ?? loginStatus.raw}${loginStatus.method ? ` (${loginStatus.method})` : ""}`
+              : loginStatus.raw,
+          });
         }
       } else {
-        lines.push(
-          `binary: ERROR [${binary.category}] ${binary.message}`,
-          `minimum: ${MIN_AGY_VERSION}`,
+        cliRows.push(
+          { label: "ERROR", value: `[${binary.category}] ${binary.message}` },
+          { label: "minimum", value: MIN_AGY_VERSION },
         );
       }
-      for (const candidate of binary.candidates ?? []) {
-        const selected = binary.ok && candidate.binary === binary.binary ? "selected" : "candidate";
-        lines.push(
-          `binary ${selected}: ${candidate.source} ${candidate.binary} · ${
-            candidate.ok
-              ? candidate.development
-                ? (candidate.version ?? "development")
-                : (candidate.version ?? "unknown")
-              : `ERROR [${candidate.category ?? "unknown"}]`
-          }`,
-        );
+      const candidates = binary.candidates ?? [];
+      if (candidates.length > 1 || !binary.ok || candidates.some((c) => !c.ok)) {
+        for (const candidate of candidates) {
+          const selectedTag = binary.ok && candidate.binary === binary.binary ? "selected" : "candidate";
+          cliRows.push({
+            label: selectedTag,
+            value: `${candidate.source} ${candidate.binary} · ${
+              candidate.ok
+                ? candidate.development
+                  ? (candidate.version ?? "development")
+                  : (candidate.version ?? "unknown")
+                : `ERROR [${candidate.category ?? "unknown"}]`
+            }`,
+          });
+        }
       }
 
+      let liveModelIds: string[] | undefined;
       try {
         const discovered = normalizeModels(parseAgyModels((await runAgyCommand(["models"])).stdout));
         if (discovered.length === 0) throw new Error("no valid model rows returned");
         currentCache = { fetchedAt: Date.now(), source: "live", models: discovered };
         registerAntigravityProvider(discovered);
-        lines.push(`models: ${discovered.length} (live)`);
+        liveModelIds = discovered.map((m) => m.id);
+        modelRows.push({
+          label: "live",
+          value: `${discovered.length} ${discovered.length === 1 ? "model" : "models"} (${liveModelIds.join(", ")})`,
+        });
         const optionalLegacyFallbackIds = new Set(["gemini-4-argon", "gemini-3.8-flash"]);
         const hasModernGemini4 = discovered.some((d) =>
           /^gemini-(?:4-(?:neon|carbon|hydrogen)|helium)$/i.test(d.id),
@@ -4701,12 +4730,43 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
           const hint = !hasAnyGemini
             ? " (Gemini models may need OAuth or GEMINI_API_KEY sign-in)"
             : "";
-          lines.push(`models: WARN not in live list: ${missing.map((m) => m.id).join(", ")}${hint}`);
+          modelRows.push({
+            label: "WARN",
+            value: `not in live list: ${missing.map((m) => m.id).join(", ")}${hint}`,
+          });
         }
       } catch (error) {
-        lines.push(
-          `models: ERROR ${error instanceof Error ? error.message : String(error)}; ${currentCache.models.length} cached (${currentCache.source})`,
-        );
+        modelRows.push({
+          label: "ERROR",
+          value: `${error instanceof Error ? error.message : String(error)}; ${currentCache.models.length} cached (${currentCache.source})`,
+        });
+      }
+
+      const selectedModel = currentCache.models.find((model) => model.id === ctx.model?.id);
+      let profileMode = "default";
+      let profileAgent: string | undefined;
+      try {
+        const configured = readAgyProcessProfile();
+        profileMode = configured.mode ?? "default";
+        profileAgent = getToolMode() === "pi" ? piToolsAgent.name : configured.agent;
+        modelRows.unshift({
+          label: "selected",
+          value: `${ctx.model?.id ?? "none"} · effort ${
+            resolveAgyModelEffort(
+              selectedModel,
+              ctx.thinkingLevel === "off"
+                ? undefined
+                : mapThinkingToEffort(
+                    ctx.thinkingLevel as Exclude<typeof ctx.thinkingLevel, "off">,
+                  ),
+            ) ?? "none"
+          }`,
+        });
+      } catch (error) {
+        driverRows.push({
+          label: "ERROR",
+          value: `profile: ${error instanceof Error ? error.message : String(error)}`,
+        });
       }
 
       let snapshot: AntigravityStateSnapshot | undefined;
@@ -4714,22 +4774,42 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         snapshot = await runAntigravity(runtime, service.snapshot);
         const executor = snapshot.executor;
         const config = executor.config;
-        lines.push(
-          `driver: ${executor.mode} · ${executor.state}${executor.pid ? ` · pid ${executor.pid}` : ""}`,
-          `driver binary: ${config?.binary ?? "none"}${config?.binaryVersion ? ` · ${config.binaryVersion}` : ""}`,
-          `driver config: model=${config?.model ?? "none"} effort=${config?.effort ?? "none"} agent=${config?.agent ?? "none"} mode=${config?.mode ?? "default"}`,
-        );
+        driverRows.push({
+          label: "status",
+          value: `${executor.mode} · ${executor.state}${executor.pid ? ` · pid ${executor.pid}` : ""}`,
+        });
+        if (
+          config?.binary &&
+          (!binary.ok || config.binary !== binary.binary || config.binaryVersion !== binary.version)
+        ) {
+          driverRows.push({
+            label: "binary",
+            value: `${config.binary}${config.binaryVersion ? ` · ${config.binaryVersion}` : ""}`,
+          });
+        }
+        driverRows.push({
+          label: "config",
+          value: `model=${config?.model ?? "none"} · effort=${config?.effort ?? "none"} · mode=${config?.mode ?? profileMode} · tools=${getToolMode()}`,
+        });
+        const activeAgent = config?.agent ?? profileAgent;
+        if (activeAgent) {
+          driverRows.push({ label: "agent", value: activeAgent });
+        }
         if (executor.stats) {
           const stats = executor.stats;
           const reasons = Object.entries(stats.recycleReasons)
             .map(([reason, count]) => `${reason}=${count}`)
             .join(", ");
-          lines.push(
-            executor.mode === "persistent" || executor.mode === "acp"
-              ? `driver stats: spawns=${stats.spawnCount} respawns=${Math.max(0, stats.spawnCount - 1)} turns=${stats.submittedTurns} reused=${stats.reusedTurns} recycles=${stats.recycleCount} current=${stats.currentProcessTurns}`
-              : `driver stats: one-shot launches=${stats.spawnCount} turns=${stats.submittedTurns}`,
-            `driver recycle reasons: ${reasons || "none"}`,
-          );
+          driverRows.push({
+            label: "stats",
+            value:
+              executor.mode === "persistent" || executor.mode === "acp"
+                ? `spawns=${stats.spawnCount} respawns=${Math.max(0, stats.spawnCount - 1)} turns=${stats.submittedTurns} reused=${stats.reusedTurns} recycles=${stats.recycleCount} current=${stats.currentProcessTurns}`
+                : `one-shot launches=${stats.spawnCount} turns=${stats.submittedTurns}`,
+          });
+          if (reasons) {
+            driverRows.push({ label: "recycles", value: reasons });
+          }
         }
         if (executor.acpQuota) {
           const q = executor.acpQuota;
@@ -4739,16 +4819,21 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
             q.resetTime ? `resets=${q.resetTime}` : undefined,
           ].filter(Boolean);
           if (quotaParts.length > 0) {
-            lines.push(`driver quota: ${quotaParts.join(" ")}`);
+            driverRows.push({ label: "quota", value: quotaParts.join(" ") });
           }
         }
         if (executor.discoveredModels?.length) {
-          lines.push(
-            `acp session models: ${executor.discoveredModels.length} (${executor.discoveredModels.map((m) => m.id).join(", ")})`,
-          );
-        }
-        if (executor.authMethods?.length) {
-          lines.push(`acp auth methods: ${executor.authMethods.map((m) => m.id).join(", ")}`);
+          const sessionIds = executor.discoveredModels.map((m) => m.id);
+          const sameAsLive =
+            liveModelIds !== undefined &&
+            liveModelIds.length === sessionIds.length &&
+            liveModelIds.every((id, idx) => id === sessionIds[idx]);
+          if (!sameAsLive) {
+            driverRows.push({
+              label: "acp models",
+              value: `${sessionIds.length} (${sessionIds.join(", ")})`,
+            });
+          }
         }
         if (executor.acpCapabilities) {
           const capList = [
@@ -4758,37 +4843,30 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
             executor.acpCapabilities.logout ? "logout" : undefined,
             executor.acpCapabilities.turnUsage ? "turn-usage" : undefined,
           ].filter(Boolean);
-          lines.push(`acp capabilities: ${capList.join(", ") || "none"}`);
+          driverRows.push({ label: "acp caps", value: capList.join(", ") || "none" });
+        }
+        if (executor.authMethods?.length) {
+          driverRows.push({
+            label: "auth modes",
+            value: executor.authMethods.map((m) => m.id).join(", "),
+          });
         }
       } catch (error) {
-        lines.push(`driver: ERROR ${error instanceof Error ? error.message : String(error)}`);
+        driverRows.push({
+          label: "ERROR",
+          value: error instanceof Error ? error.message : String(error),
+        });
       }
 
-      const selected = currentCache.models.find((model) => model.id === ctx.model?.id);
-      let profile = "agent=none mode=default";
-      try {
-        const configured = readAgyProcessProfile();
-        const agent = getToolMode() === "pi" ? piToolsAgent.name : configured.agent;
-        profile = `agent=${agent ?? "none"} mode=${configured.mode ?? "default"} tools=${getToolMode()}`;
-        lines.push(
-          `selection: ${ctx.model?.id ?? "none"} · effort ${
-            resolveAgyModelEffort(
-              selected,
-              ctx.thinkingLevel === "off"
-                ? undefined
-                : mapThinkingToEffort(
-                    ctx.thinkingLevel as Exclude<typeof ctx.thinkingLevel, "off">,
-                  ),
-            ) ?? "none"
-          }`,
-        );
-      } catch (error) {
-        lines.push(`profile: ERROR ${error instanceof Error ? error.message : String(error)}`);
-      }
-      lines.push(`profile: ${profile}`);
-      lines.push(
-        `bridge: enabled=${BRIDGE_ENABLED} running=${bridgeManager.isRunning()} prepared=${bridgeManager.isRegistered()} revision=${bridgeManager.processRevision()}`,
-        `bridge discovery: ${bridgeManager.isRegistered() ? mcpConfig.directory : "none"}`,
+      bridgeSessionRows.push(
+        {
+          label: "bridge",
+          value: `enabled=${BRIDGE_ENABLED} · running=${bridgeManager.isRunning()} · prepared=${bridgeManager.isRegistered()} · rev ${bridgeManager.processRevision()}`,
+        },
+        {
+          label: "discovery",
+          value: bridgeManager.isRegistered() ? mcpConfig.directory : "none",
+        },
       );
 
       const conversationId = snapshot?.conversationId;
@@ -4797,19 +4875,51 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
           agyConversationExists(conversationId),
           readAgyConversationMetadata(conversationId),
         ]);
-        lines.push(
-          `conversation: ${conversationId} · db ${exists ? "readable" : "missing/unreadable"}`,
-          `metadata: ${metadata.status}`,
-        );
+        bridgeSessionRows.push({
+          label: "conv",
+          value: `${conversationId} · db ${exists ? "readable" : "missing/unreadable"} · metadata ${metadata.status}`,
+        });
       } else {
-        lines.push("conversation: none", "metadata: not applicable");
+        bridgeSessionRows.push({ label: "conv", value: "none" });
       }
-      lines.push(
-        ...formatAgyStorageHealthLines(inspectAgyStorageHealth(), {
-          agyVersion: binary.ok ? binary.version : undefined,
-        }),
-      );
-      ctx.ui.notify(lines.join("\n"), binary.ok ? "info" : "error");
+
+      const rawStorageLines = formatAgyStorageHealthLines(inspectAgyStorageHealth(), {
+        agyVersion: binary.ok ? binary.version : undefined,
+      });
+      for (const rawLine of rawStorageLines) {
+        const stripped = rawLine.replace(/^storage:\s*/i, "");
+        if (/^WARN\b/i.test(stripped)) {
+          storageRows.push({
+            label: "WARN",
+            value: stripped.replace(/^WARN\s+/i, ""),
+          });
+        } else {
+          const segments = stripped.split(" · ");
+          const dbSegs = segments.filter(
+            (s) => s.startsWith("conversations=") || s.startsWith("wal="),
+          );
+          const metaSegs = segments.filter(
+            (s) => !s.startsWith("conversations=") && !s.startsWith("wal="),
+          );
+          if (dbSegs.length > 0 && metaSegs.length > 0) {
+            storageRows.push(
+              { label: "db", value: dbSegs.join(" · ") },
+              { label: "index", value: metaSegs.join(" · ") },
+            );
+          } else {
+            storageRows.push({ label: "db", value: stripped });
+          }
+        }
+      }
+
+      const sections: AgyDoctorSection[] = [
+        { title: "CLI & Auth", rows: cliRows },
+        { title: "Models & Selection", rows: modelRows },
+        { title: "Driver & ACP", rows: driverRows },
+        { title: "Bridge & Session", rows: bridgeSessionRows },
+        { title: "Storage", rows: storageRows },
+      ];
+      ctx.ui.notify(formatAgyDoctorReport(sections), binary.ok ? "info" : "error");
     },
   });
 
@@ -5651,7 +5761,10 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
 
   const handleConsultCommand = async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
     if (await handleOtherPiModelConsult(args, ctx)) return;
-    const parsed = resolveAgyConsultSpec(args, currentCache.models, { allowEmptyPrompt: true });
+    const parsed = resolveAgyConsultSpec(args, currentCache.models, {
+      allowEmptyPrompt: true,
+      strictCatalog: currentCache.source === "live",
+    });
     if (!parsed.ok) {
       ctx.ui.notify(parsed.error, "error");
       return;
@@ -5746,7 +5859,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
 
   const consultCommandOptions = {
     description:
-      "Switch or one-shot consult model: /m <opus|sonnet|neon|helium|argon|carbon|hydrogen|orch|flash>[1|2|3|4] [prompt] (omit prompt to switch; with prompt, consults for 1 turn)",
+      "Switch or one-shot consult model: /m <opus|sonnet|neon|helium|carbon|hydrogen|orch>[1|2|3|4] [prompt] (omit prompt to switch; with prompt, consults for 1 turn)",
     getArgumentCompletions: (argumentPrefix: string) => {
       const probedModelId = activeSessionCtx
         ? probeCtx(() =>

@@ -183,6 +183,117 @@ export class AgyTurnController {
       });
     });
   }
+
+  #waitNextWithTimeout(ms: number, signal?: AbortSignal): Promise<AgyActivity | null> {
+    const queued = this.#queue.shift();
+    if (queued !== undefined) return Promise.resolve(queued);
+    if (this.#closed || this.#failure || signal?.aborted || ms <= 0) return Promise.resolve(null);
+    return new Promise<AgyActivity | null>((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const onAbort = () => finish(null);
+      const waiter: Waiter = (activity) => finish(activity);
+      const cleanup = () => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        signal?.removeEventListener("abort", onAbort);
+        const idx = this.#waiters.indexOf(waiter);
+        if (idx >= 0) this.#waiters.splice(idx, 1);
+      };
+      const finish = (activity: AgyActivity | null) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(activity);
+      };
+      this.#waiters.push(waiter);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(() => finish(null), ms);
+      timer.unref?.();
+    });
+  }
+
+  /**
+   * Drain sibling `bridge_call` activities for a parallel tool batch (e.g. `agy 1.6.2+`
+   * executing up to 16 parallel-safe MCP calls concurrently), optionally waiting a brief
+   * coalesce window for remaining loopback HTTP requests in the same burst. Any non-bridge
+   * activities observed along the way are restored to the front of `#queue` in exact FIFO
+   * order so nothing is dropped or reordered.
+   */
+  async collectParallelBridgeCalls(options: {
+    maxAdditional: number;
+    waitForMore: boolean;
+    idleMs?: number;
+    maxTotalMs?: number;
+    signal?: AbortSignal;
+    canDeferActivity?: (activity: AgyActivity) => boolean;
+  }): Promise<Array<Extract<AgyActivity, { type: "bridge_call" }>>> {
+    const maxAdditional = Math.max(0, Math.floor(options.maxAdditional));
+    if (maxAdditional === 0) return [];
+    const canDefer = options.canDeferActivity ?? (() => false);
+    const batch: Array<Extract<AgyActivity, { type: "bridge_call" }>> = [];
+    const deferred: AgyActivity[] = [];
+
+    const drainQueued = (): boolean => {
+      while (this.#queue.length > 0 && batch.length < maxAdditional) {
+        const nextItem = this.#queue[0]!;
+        if (nextItem.type === "bridge_call") {
+          batch.push(this.#queue.shift() as Extract<AgyActivity, { type: "bridge_call" }>);
+        } else if (canDefer(nextItem)) {
+          deferred.push(this.#queue.shift()!);
+        } else {
+          return true;
+        }
+      }
+      return batch.length >= maxAdditional;
+    };
+
+    try {
+      const stopped = drainQueued();
+      if (
+        stopped ||
+        !options.waitForMore ||
+        this.#closed ||
+        this.#failure ||
+        options.signal?.aborted
+      ) {
+        return batch;
+      }
+
+      const idleMs = Math.max(0, options.idleMs ?? 18);
+      const maxTotalMs = Math.max(idleMs, options.maxTotalMs ?? 50);
+      const deadline = Date.now() + maxTotalMs;
+
+      while (
+        batch.length < maxAdditional &&
+        !this.#closed &&
+        !this.#failure &&
+        !options.signal?.aborted
+      ) {
+        const remaining = Math.min(idleMs, deadline - Date.now());
+        if (remaining <= 0) break;
+        const nextItem = await this.#waitNextWithTimeout(remaining, options.signal);
+        if (!nextItem) break;
+        if (nextItem.type === "bridge_call") {
+          batch.push(nextItem);
+          if (drainQueued()) break;
+        } else if (canDefer(nextItem)) {
+          deferred.push(nextItem);
+          if (drainQueued()) break;
+        } else {
+          deferred.push(nextItem);
+          break;
+        }
+      }
+      return batch;
+    } finally {
+      if (deferred.length > 0) {
+        this.#queue.unshift(...deferred);
+      }
+    }
+  }
 }
 
 const USAGE_KEYS = [

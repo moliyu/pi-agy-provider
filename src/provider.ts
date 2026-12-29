@@ -373,6 +373,79 @@ const MAX_REFERENCED_PROMPT_IMAGE_BYTES = 10 * 1024 * 1024;
 const REFERENCED_IMAGE_PATH_RE =
   /["']([^"'\r\n]+?\.(?:png|jpe?g|gif|webp|bmp))["']|(?<=^|[\s(\[:=])([^\s"'`<>()[\]{},;]+?\.(?:png|jpe?g|gif|webp|bmp))(?=$|[\s)\]}>,.;:!?'"`])/gi;
 
+/**
+ * Mask inline backtick code spans, fenced code blocks, and unclosed
+ * backtick-prefixed tokens (e.g. `` `/path/a.png`` or `` `"/a b.png"``)
+ * with spaces so prompt path scanners skip literal code/path references
+ * (matching `pi-img-compress@0.1.4`).
+ */
+function maskBacktickSpans(text: string): string {
+  if (!text.includes("`")) return text;
+  const chars = text.split("");
+  const maskRange = (start: number, end: number) => {
+    for (let k = start; k < end; k += 1) {
+      if (chars[k] !== "\n" && chars[k] !== "\r") chars[k] = " ";
+    }
+  };
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] !== "`") {
+      i += 1;
+      continue;
+    }
+    let runEnd = i;
+    while (runEnd < text.length && text[runEnd] === "`") runEnd += 1;
+    const ticks = runEnd - i;
+
+    let closeEnd = -1;
+    let j = runEnd;
+    while (j < text.length) {
+      if (text[j] !== "`") {
+        j += 1;
+        continue;
+      }
+      let nextRunEnd = j;
+      while (nextRunEnd < text.length && text[nextRunEnd] === "`") nextRunEnd += 1;
+      const nextTicks = nextRunEnd - j;
+      if (ticks >= 3 ? nextTicks >= ticks : nextTicks === ticks) {
+        closeEnd = nextRunEnd;
+        break;
+      }
+      j = nextRunEnd;
+    }
+
+    if (closeEnd !== -1) {
+      maskRange(i, closeEnd);
+      i = closeEnd;
+    } else if (ticks >= 3) {
+      maskRange(i, text.length);
+      break;
+    } else {
+      let tokenEnd = runEnd;
+      const first = text[runEnd];
+      if (first === '"' || first === "'") {
+        tokenEnd = runEnd + 1;
+        while (
+          tokenEnd < text.length &&
+          text[tokenEnd] !== first &&
+          text[tokenEnd] !== "\n" &&
+          text[tokenEnd] !== "\r"
+        ) {
+          tokenEnd += 1;
+        }
+        if (tokenEnd < text.length && text[tokenEnd] === first) tokenEnd += 1;
+      } else {
+        while (tokenEnd < text.length && !/[\s]/.test(text[tokenEnd]!)) {
+          tokenEnd += 1;
+        }
+      }
+      maskRange(i, tokenEnd);
+      i = tokenEnd;
+    }
+  }
+  return chars.join("");
+}
+
 function detectImageExtensionFromBytes(bytes: Buffer): string | undefined {
   if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
     return "png";
@@ -438,8 +511,9 @@ export function extractReferencedPromptImages(
   }
 
   const attached: AgyPromptImage[] = [];
+  const scanText = maskBacktickSpans(text);
   REFERENCED_IMAGE_PATH_RE.lastIndex = 0;
-  for (const match of text.matchAll(REFERENCED_IMAGE_PATH_RE)) {
+  for (const match of scanText.matchAll(REFERENCED_IMAGE_PATH_RE)) {
     if (attached.length >= MAX_REFERENCED_PROMPT_IMAGES) break;
     const rawToken = match[1] ?? match[2];
     if (!rawToken) continue;
@@ -572,8 +646,9 @@ export function extractReferencedPromptMedia(text: string, cwd: string): AgyProm
   const attached: AgyPromptMedia[] = [];
   let totalBytes = 0;
 
+  const scanText = maskBacktickSpans(text);
   REFERENCED_MEDIA_PATH_RE.lastIndex = 0;
-  for (const match of text.matchAll(REFERENCED_MEDIA_PATH_RE)) {
+  for (const match of scanText.matchAll(REFERENCED_MEDIA_PATH_RE)) {
     if (attached.length >= MAX_REFERENCED_PROMPT_MEDIA) break;
     const rawToken = match[1] ?? match[2];
     if (!rawToken) continue;
@@ -2624,32 +2699,55 @@ export function streamAntigravity(
             }
             case "bridge_call": {
               if (isolatedRequest) break;
-              // agy invoked a pi tool through the bridge: end this message
-              // with a toolUse for the REAL pi tool so pi executes it with
-              // full ownership (hooks, permissions, rendering, abort).
+              // agy 1.6.2+ dispatches up to 16 parallel-safe MCP calls at once.
+              // Coalesce sibling bridge_calls into one toolUse message so Pi runs
+              // them concurrently via executeToolCallsParallel instead of N serial turns.
+              const extras = await controller.collectParallelBridgeCalls({
+                maxAdditional: 15,
+                waitForMore: bridge.isReadOnlyTool(activity.name),
+                idleMs: 18,
+                maxTotalMs: 50,
+                signal: options?.signal,
+                canDeferActivity: (candidate) =>
+                  candidate.type === "usage" ||
+                  candidate.type === "tool_summary" ||
+                  ((candidate.type === "tool_start" ||
+                    candidate.type === "tool_done" ||
+                    candidate.type === "tool_error") &&
+                    isBridgedMcpStep(candidate, bridge.serverName)),
+              });
+              for (const extra of extras) {
+                try {
+                  onActivity?.(extra);
+                } catch {
+                  // UI side channels are best-effort and must never fail the turn.
+                }
+              }
               closeText();
               closePendingForBridge();
-              const toolCall = {
-                type: "toolCall" as const,
-                id: activity.id,
-                name: activity.name,
-                arguments: activity.args,
-              };
-              output.content.push(toolCall);
-              const index = output.content.length - 1;
-              stream.push({ type: "toolcall_start", contentIndex: index, partial: output });
-              stream.push({
-                type: "toolcall_delta",
-                contentIndex: index,
-                delta: JSON.stringify(toolCall.arguments ?? {}),
-                partial: output,
-              });
-              stream.push({
-                type: "toolcall_end",
-                contentIndex: index,
-                toolCall,
-                partial: output,
-              });
+              for (const call of [activity, ...extras]) {
+                const toolCall = {
+                  type: "toolCall" as const,
+                  id: call.id,
+                  name: call.name,
+                  arguments: call.args,
+                };
+                output.content.push(toolCall);
+                const index = output.content.length - 1;
+                stream.push({ type: "toolcall_start", contentIndex: index, partial: output });
+                stream.push({
+                  type: "toolcall_delta",
+                  contentIndex: index,
+                  delta: JSON.stringify(toolCall.arguments ?? {}),
+                  partial: output,
+                });
+                stream.push({
+                  type: "toolcall_end",
+                  contentIndex: index,
+                  toolCall,
+                  partial: output,
+                });
+              }
               endWithToolUse();
               return;
             }

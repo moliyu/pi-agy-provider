@@ -527,13 +527,16 @@ export function parseConsultEffortToken(token: string | undefined): AgyEffort | 
 export function findAgyConsultModel(
   token: string,
   models: readonly AgyModelInfo[] = ALL_FALLBACK_MODELS,
+  options: { allowFallback?: boolean } = {},
 ): AgyModelInfo | undefined {
   const key = token.trim().toLowerCase();
   if (!key) return undefined;
   const catalog: AgyModelInfo[] = [...models];
-  for (const fallback of ALL_FALLBACK_MODELS) {
-    if (!catalog.some((m) => m.id === fallback.id)) {
-      catalog.push(fallback);
+  if (options.allowFallback !== false) {
+    for (const fallback of ALL_FALLBACK_MODELS) {
+      if (!catalog.some((m) => m.id === fallback.id)) {
+        catalog.push(fallback);
+      }
     }
   }
   const canonicalId = CONSULT_MODEL_ALIASES[key];
@@ -566,21 +569,33 @@ export type ResolvedAgyConsultSpec =
     };
 
 export const CONSULT_USAGE_MESSAGE =
-  'Usage: /m <opus|sonnet|neon|helium|argon|carbon|hydrogen|orch|flash>[1|2|3|4] [prompt] (thinking: 1=low, 2=mid, 3=high, 4=xhigh, omit=session current)';
+  'Usage: /m <opus|sonnet|neon|helium|carbon|hydrogen|orch>[1|2|3|4] [prompt] (thinking: 1=low, 2=mid, 3=high, 4=xhigh, omit=session current)';
+
+export const CONSULT_COMPLETION_ALIASES = [
+  "neon",
+  "helium",
+  "hydrogen",
+  "carbon",
+  "argon",
+  "orch",
+  "opus",
+  "sonnet",
+  "flash",
+] as const;
 
 /**
  * Parse `/m <spec> [prompt]` arguments.
  * Supports:
- * - `/m argon <prompt>` (uses session's current thinking level)
- * - `/m argon3 <prompt>`, `/m hydrogen4 <prompt>`, `/m opus2 <prompt>`, `/m sonnet1 <prompt>`, `/m flash3 <prompt>`
- * - `/m argon 3 <prompt>`, `/m opus:2 <prompt>`, `/m argon-1 <prompt>`
- * - `/m argon3`, `/m flash` (when `allowEmptyPrompt: true`, switches session model/thinking)
- * - Full/partial model IDs (`gemini-4-argon`, `gemini-4-hydrogen`, `claude-opus-5-5`, etc.)
+ * - `/m neon <prompt>` (uses session's current thinking level)
+ * - `/m helium4 <prompt>`, `/m hydrogen4 <prompt>`, `/m opus2 <prompt>`, `/m sonnet1 <prompt>`
+ * - `/m neon 3 <prompt>`, `/m opus:2 <prompt>`, `/m helium-1 <prompt>`
+ * - `/m helium3`, `/m neon4` (when `allowEmptyPrompt: true`, switches session model/thinking)
+ * - Full/partial model IDs (`gemini-4-neon`, `gemini-helium`, `gemini-4-hydrogen`, `claude-opus-5-5`, etc.)
  */
 export function resolveAgyConsultSpec(
   args: string,
   models: readonly AgyModelInfo[] = ALL_FALLBACK_MODELS,
-  options: { allowEmptyPrompt?: boolean } = {},
+  options: { allowEmptyPrompt?: boolean; strictCatalog?: boolean } = {},
 ): ResolvedAgyConsultSpec {
   const trimmed = args.trim();
   if (!trimmed) {
@@ -612,11 +627,31 @@ export function resolveAgyConsultSpec(
     }
   }
 
-  const model = findAgyConsultModel(modelToken, models);
+  const model = findAgyConsultModel(modelToken, models, {
+    allowFallback: !options.strictCatalog,
+  });
   if (!model) {
+    const availableAliases = CONSULT_COMPLETION_ALIASES.filter((alias) =>
+      Boolean(findAgyConsultModel(alias, models, { allowFallback: false })),
+    );
+    const aliasList =
+      availableAliases.length > 0
+        ? availableAliases.join(", ")
+        : "opus, sonnet, neon, helium, carbon, hydrogen, orch";
+    if (options.strictCatalog) {
+      const retiredMatch = findAgyConsultModel(modelToken, ALL_FALLBACK_MODELS, {
+        allowFallback: true,
+      });
+      if (retiredMatch) {
+        return {
+          ok: false,
+          error: `Model "${retiredMatch.id}" is not currently available in your agy catalog. Available aliases: ${aliasList}.`,
+        };
+      }
+    }
     return {
       ok: false,
-      error: `Unknown model "${rawSpec}". Supported aliases: opus, sonnet, neon, helium, argon, carbon, hydrogen, orch, flash (with optional 1=low, 2=mid, 3=high, 4=xhigh).`,
+      error: `Unknown model "${rawSpec}". Supported aliases: ${aliasList} (with optional 1=low, 2=mid, 3=high, 4=xhigh).`,
     };
   }
 
@@ -652,15 +687,15 @@ export function getAgyConsultCompletions(
   if (argumentPrefix.includes(" ")) return null;
   const prefix = argumentPrefix.trim().toLowerCase();
   const activeId = currentModelId?.trim().toLowerCase();
-  const aliases = ["neon", "helium", "hydrogen", "carbon", "argon", "orch", "opus", "sonnet", "flash"] as const;
   const items: Array<{ value: string; label: string; description: string }> = [];
 
-  for (const alias of aliases) {
-    const model = findAgyConsultModel(alias, models);
-    const isCurrentModel = Boolean(activeId && model?.id.toLowerCase() === activeId);
-    const hasEfforts = (model?.supportedEfforts.length ?? 0) > 0;
+  for (const alias of CONSULT_COMPLETION_ALIASES) {
+    const model = findAgyConsultModel(alias, models, { allowFallback: false });
+    if (!model) continue;
+    const isCurrentModel = Boolean(activeId && model.id.toLowerCase() === activeId);
+    const hasEfforts = model.supportedEfforts.length > 0;
     if (isCurrentModel && (!currentEffort || !hasEfforts)) continue;
-    const modelLabel = model ? `${model.name} (${model.id})` : alias;
+    const modelLabel = `${model.name} (${model.id})`;
     if (!isCurrentModel) {
       items.push({
         value: `${alias} `,

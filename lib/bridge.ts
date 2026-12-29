@@ -250,6 +250,17 @@ export class AgyPiBridge {
     return this.#tools.some((tool) => tool.name === name) || this.#dynamic.has(name);
   }
 
+  /**
+   * True when `name` (unprefixed Pi tool name) advertises `readOnlyHint: true`
+   * on the bridge and is therefore safe to coalesce with sibling parallel calls
+   * dispatched by `agy >= 1.6.2`.
+   */
+  isReadOnlyTool(name: string): boolean {
+    const def = this.#tools.find((tool) => tool.name === name) ?? this.#dynamic.get(name);
+    const annotations = normalizeBridgeAnnotations(`${BRIDGE_TOOL_PREFIX}${name}`, def?.annotations);
+    return annotations?.readOnlyHint === true;
+  }
+
   /** Return the JSON schema parameters for a bridged tool, if known. */
   getToolParameters(name: string): unknown {
     return (

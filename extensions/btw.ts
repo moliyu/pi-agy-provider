@@ -43,6 +43,11 @@ import {
 } from "@earendil-works/pi-tui";
 import { loadBtwExtensionResources, readBtwExtensionSources, readBtwWorkspaceMode } from "./btw-extension-tools.ts";
 import { createBtwSshWorkspace, type BtwSshWorkspace } from "./btw-ssh-workspace.ts";
+import {
+  ALL_FALLBACK_MODELS,
+  CONSULT_COMPLETION_ALIASES,
+  CONSULT_MODEL_ALIASES,
+} from "../lib/models.ts";
 import { AGY_BTW_INTERCEPT_EVENT, type AgyBtwInterceptPayload } from "../lib/subagents.ts";
 
 export const IMAGE_COMPRESS_TRANSFORM_INPUT_EVENT = "pi-img-compress:transform-input";
@@ -530,15 +535,63 @@ function extractThinking(message: AssistantMessage): string {
   return extractText(message.content, "thinking");
 }
 
-const BTW_MODEL_ALIASES: Readonly<Record<string, { id: string; label: string; preferredProvider?: string }>> = {
-  neon: { id: "gemini-4-neon", label: "Gemini 4 Neon", preferredProvider: "antigravity" },
-  argon: { id: "gemini-4-argon", label: "Gemini 4 Argon", preferredProvider: "antigravity" },
-  flash: { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", preferredProvider: "antigravity" },
-  opus: { id: "claude-opus-5-5", label: "Claude Opus 5.5", preferredProvider: "antigravity" },
-  sonnet: { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", preferredProvider: "antigravity" },
-  grok: { id: "grok-4.7", label: "Grok 4.7", preferredProvider: "xai-oauth" },
-  "grok-fast": { id: "grok-4.7-non-reasoning", label: "Grok 4.7 (non-reasoning)", preferredProvider: "xai-oauth" },
+type BtwModelAliasEntry = {
+  id: string;
+  label: string;
+  preferredProvider?: string;
+  fallbackEfforts: readonly string[];
+  fixedThinkingOff?: boolean;
 };
+
+const BTW_EXTRA_MODEL_ALIASES: Readonly<Record<string, BtwModelAliasEntry>> = {
+  grok: {
+    id: "grok-4.7",
+    label: "Grok 4.7",
+    preferredProvider: "xai-oauth",
+    fallbackEfforts: ["low", "medium", "high"],
+  },
+  "grok-fast": {
+    id: "grok-4.7-non-reasoning",
+    label: "Grok 4.7 (non-reasoning)",
+    preferredProvider: "xai-oauth",
+    fallbackEfforts: [],
+    fixedThinkingOff: true,
+  },
+};
+
+const FALLBACK_MODEL_BY_ID = new Map(ALL_FALLBACK_MODELS.map((m) => [m.id.toLowerCase(), m]));
+
+const BTW_MODEL_ALIASES: Readonly<Record<string, BtwModelAliasEntry>> = {
+  ...Object.fromEntries(
+    Object.entries(CONSULT_MODEL_ALIASES).map(([alias, id]) => {
+      const fallback = FALLBACK_MODEL_BY_ID.get(id.toLowerCase());
+      return [
+        alias,
+        {
+          id,
+          label: fallback?.name ?? id,
+          preferredProvider: "antigravity",
+          fallbackEfforts: fallback?.supportedEfforts ?? ["low", "medium", "high"],
+        } satisfies BtwModelAliasEntry,
+      ];
+    }),
+  ),
+  ...BTW_EXTRA_MODEL_ALIASES,
+};
+
+const BTW_ALIAS_COMPLETION_ORDER: readonly string[] = [
+  ...CONSULT_COMPLETION_ALIASES,
+  "grok",
+  "grok-fast",
+];
+
+const BTW_ALIAS_TOKEN_RE = new RegExp(
+  `^(${Object.keys(BTW_MODEL_ALIASES)
+    .sort((a, b) => b.length - a.length)
+    .map((key) => key.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\$&"))
+    .join("|")})(?:[-:]?(0|1|2|3|4|off|low|mid|medium|high|xhigh|extra|max))?$`,
+  "i",
+);
 
 function parseBtwThinkingToken(token: string | undefined): SessionThinkingLevel | undefined {
   if (!token) return undefined;
@@ -558,7 +611,10 @@ function parseBtwThinkingToken(token: string | undefined): SessionThinkingLevel 
       return "high";
     case "4":
     case "xhigh":
+    case "extra":
       return "xhigh";
+    case "max":
+      return "max" as SessionThinkingLevel;
     case "minimal":
       return "minimal" as SessionThinkingLevel;
     default:
@@ -599,17 +655,19 @@ function parseSingleBtwModelSpecToken(
     return { action: "clear" };
   }
 
-  const aliasMatch = token.match(
-    /^(neon|argon|flash|opus|sonnet|grok-fast|grok)(?:[-:]?(0|1|2|3|4|off|low|mid|medium|high|xhigh))?$/i,
-  );
+  const aliasMatch = token.match(BTW_ALIAS_TOKEN_RE);
   if (aliasMatch) {
     const base = aliasMatch[1]!.toLowerCase();
-    const thinkingLevel =
-      base === "grok-fast" ? "off" : parseBtwThinkingToken(aliasMatch[2]);
+    const aliasInfo = BTW_MODEL_ALIASES[base];
+    const thinkingLevel = aliasInfo?.fixedThinkingOff
+      ? "off"
+      : parseBtwThinkingToken(aliasMatch[2]);
     return { query: base, thinkingLevel };
   }
 
-  const suffixMatch = token.match(/^([a-z0-9/_.-]+?):?(?:[-:](0|1|2|3|4|off|low|mid|medium|high|xhigh))$/i);
+  const suffixMatch = token.match(
+    /^([a-z0-9/_.-]+?):?(?:[-:](0|1|2|3|4|off|low|mid|medium|high|xhigh|extra|max))$/i,
+  );
   if (suffixMatch && !BTW_MODEL_ALIASES[lower]) {
     const thinkingLevel = parseBtwThinkingToken(suffixMatch[2]);
     if (thinkingLevel) {
@@ -679,7 +737,7 @@ export function parseBtwModelArgs(args: string): ParsedBtwModelCommand {
   return {
     action: "invalid",
     message:
-      "Usage: /btw:model [neon|opus|sonnet|argon|flash|grok][1|2|3|4] [prompt] | <provider>/<model> [prompt] | clear",
+      "Usage: /btw:model [neon|helium|hydrogen|carbon|orch|opus|sonnet|grok][1|2|3|4] [prompt] | <provider>/<model> [prompt] | clear",
   };
 }
 
@@ -691,9 +749,10 @@ export function resolveBtwModelQuery(
   if (!raw) return null;
   const lower = raw.toLowerCase();
 
+  const availableModels = ctx.modelRegistry.getAvailable() as SessionModel[];
   const allModels = [
-    ...ctx.modelRegistry.getAvailable(),
-    ...ctx.modelRegistry.getAll(),
+    ...availableModels,
+    ...(ctx.modelRegistry.getAll() as SessionModel[]),
   ];
   const uniqueModels: SessionModel[] = [];
   const seen = new Set<string>();
@@ -701,16 +760,24 @@ export function resolveBtwModelQuery(
     const key = `${m.provider}/${m.id}`;
     if (!seen.has(key)) {
       seen.add(key);
-      uniqueModels.push(m as SessionModel);
+      uniqueModels.push(m);
     }
   }
 
   const aliasEntry = BTW_MODEL_ALIASES[lower];
   if (aliasEntry) {
     if (aliasEntry.preferredProvider) {
+      const preferredAvailable = availableModels.find(
+        (m) =>
+          m.provider.toLowerCase() === aliasEntry.preferredProvider!.toLowerCase() &&
+          m.id.toLowerCase() === aliasEntry.id.toLowerCase(),
+      );
+      if (preferredAvailable) return preferredAvailable;
       const preferred = ctx.modelRegistry.find(aliasEntry.preferredProvider, aliasEntry.id);
       if (preferred) return preferred as SessionModel;
     }
+    const byAvailableId = availableModels.find((m) => m.id.toLowerCase() === aliasEntry.id.toLowerCase());
+    if (byAvailableId) return byAvailableId;
     const byExactId = uniqueModels.find((m) => m.id.toLowerCase() === aliasEntry.id.toLowerCase());
     if (byExactId) return byExactId;
     const byPartial = uniqueModels.find((m) => m.id.toLowerCase().includes(lower));
@@ -744,6 +811,26 @@ export type BtwCompletionItem = {
   description: string;
 };
 
+function resolveBtwAliasEfforts(
+  entry: BtwModelAliasEntry,
+  matchedModel?: SessionModel,
+): readonly string[] {
+  if (entry.fixedThinkingOff) return [];
+  if (matchedModel) {
+    const tmap = (matchedModel as { thinkingLevelMap?: Record<string, string | null> })
+      .thinkingLevelMap;
+    if (tmap && typeof tmap === "object") {
+      return (["low", "medium", "high", "xhigh", "max"] as const).filter((lvl) =>
+        Boolean(tmap[lvl]),
+      );
+    }
+    if ((matchedModel as { reasoning?: boolean }).reasoning === false) {
+      return [];
+    }
+  }
+  return entry.fallbackEfforts;
+}
+
 export function getBtwModelCompletions(
   argumentPrefix: string,
   ctx?: ExtensionContext | ExtensionCommandContext | null,
@@ -757,48 +844,79 @@ export function getBtwModelCompletions(
     },
   ];
 
-  const aliasOrder = ["neon", "flash", "argon", "opus", "sonnet", "grok", "grok-fast"] as const;
-  for (const alias of aliasOrder) {
-    const info = BTW_MODEL_ALIASES[alias]!;
-    if (alias === "grok-fast") {
+  const registryAvailable = ctx ? (ctx.modelRegistry.getAvailable() as SessionModel[]) : [];
+  const hasLiveRegistry = Boolean(ctx && registryAvailable.length > 0);
+  const emittedModelKeys = new Set<string>();
+
+  for (const alias of BTW_ALIAS_COMPLETION_ORDER) {
+    const info = BTW_MODEL_ALIASES[alias];
+    if (!info) continue;
+    let matchedModel: SessionModel | undefined;
+    if (hasLiveRegistry) {
+      matchedModel =
+        (info.preferredProvider
+          ? registryAvailable.find(
+              (m) =>
+                m.provider.toLowerCase() === info.preferredProvider!.toLowerCase() &&
+                m.id.toLowerCase() === info.id.toLowerCase(),
+            )
+          : undefined) ??
+        registryAvailable.find((m) => m.id.toLowerCase() === info.id.toLowerCase());
+      if (!matchedModel) continue;
+      emittedModelKeys.add(`${matchedModel.provider.toLowerCase()}/${matchedModel.id.toLowerCase()}`);
+    }
+
+    const displayLabel = matchedModel?.name || info.label;
+    if (info.fixedThinkingOff) {
       items.push({
         value: alias,
         label: alias,
-        description: `${info.label} (${info.id}) · thinking off`,
+        description: `${displayLabel} (${info.id}) · thinking off`,
       });
       continue;
     }
+
+    const supportedEfforts = resolveBtwAliasEfforts(info, matchedModel);
+    const hasEfforts = supportedEfforts.length > 0;
     items.push({
       value: alias,
       label: alias,
-      description: `${info.label} (${info.id}) · keep current thinking`,
+      description: hasEfforts
+        ? `${displayLabel} (${info.id}) · keep current thinking`
+        : `${displayLabel} (${info.id}) · plan & execute`,
     });
-    const effortLevels: ReadonlyArray<readonly [string, string]> =
-      alias === "neon"
-        ? [
-            ["1", "low"],
-            ["2", "medium"],
-            ["3", "high"],
-            ["4", "xhigh"],
-          ]
-        : [
-            ["1", "low"],
-            ["2", "medium"],
-            ["3", "high"],
-          ];
-    for (const [digit, level] of effortLevels) {
+
+    if (!hasEfforts) continue;
+
+    const numericLevels: Array<readonly [string, string, string]> = [
+      ["1", "low", "low"],
+      ["2", "medium", "medium"],
+      ["3", "high", "high"],
+    ];
+    if (supportedEfforts.includes("xhigh")) {
+      numericLevels.push(["4", "xhigh", "xhigh"]);
+    }
+    for (const [digit, level, effortKey] of numericLevels) {
+      if (!supportedEfforts.includes(effortKey)) continue;
       items.push({
         value: `${alias}${digit}`,
         label: `${alias}${digit}`,
-        description: `${info.label} (${info.id}) · thinking ${level}`,
+        description: `${displayLabel} (${info.id}) · thinking ${level}`,
+      });
+    }
+    if (supportedEfforts.includes("max")) {
+      items.push({
+        value: `${alias}:max`,
+        label: `${alias}:max`,
+        description: `${displayLabel} (${info.id}) · thinking max`,
       });
     }
   }
 
   if (ctx) {
-    const knownIds = new Set(Object.values(BTW_MODEL_ALIASES).map((a) => a.id.toLowerCase()));
-    for (const model of ctx.modelRegistry.getAvailable()) {
-      if (knownIds.has(model.id.toLowerCase())) continue;
+    for (const model of registryAvailable) {
+      const modelKey = `${model.provider.toLowerCase()}/${model.id.toLowerCase()}`;
+      if (emittedModelKeys.has(modelKey)) continue;
       const ref = `${model.provider}/${model.id}`;
       items.push({
         value: ref,
@@ -812,12 +930,39 @@ export function getBtwModelCompletions(
     return items;
   }
 
-  return items.filter(
+  const prefixMatches = items.filter(
     (item) =>
       item.label.toLowerCase().startsWith(prefix) ||
-      item.value.toLowerCase().startsWith(prefix) ||
+      item.value.toLowerCase().startsWith(prefix),
+  );
+  if (prefixMatches.length > 0) {
+    return prefixMatches;
+  }
+
+  return items.filter(
+    (item) =>
+      item.label.toLowerCase().includes(prefix) ||
+      item.value.toLowerCase().includes(prefix) ||
       item.description.toLowerCase().includes(prefix),
   );
+}
+
+/** Complete `/btw -m <model>`, `/btw -m=<model>`, `/btw --model <model>`, and `-s`/`--save` combinations. */
+export function getBtwCommandFlagCompletions(
+  argumentPrefix: string,
+  ctx?: ExtensionContext | ExtensionCommandContext | null,
+): BtwCompletionItem[] | null {
+  const mFlagMatch = argumentPrefix.match(/^(?:(?:--save|-s)\s+)?(?:-m|--model)(?:\s+|=)([^\s]*)$/);
+  if (!mFlagMatch) return null;
+  const typedModel = mFlagMatch[1] ?? "";
+  const leadingPrefix = argumentPrefix.slice(0, argumentPrefix.length - typedModel.length);
+  const items = getBtwModelCompletions(typedModel, ctx).filter((i) => i.value !== "clear");
+  if (items.length === 0) return null;
+  return items.map((item) => ({
+    value: `${leadingPrefix}${item.value} `,
+    label: item.label,
+    description: item.description,
+  }));
 }
 
 function getBtwThinkingCompletions(argumentPrefix: string): BtwCompletionItem[] {
@@ -3513,7 +3658,7 @@ export default function (pi: ExtensionAPI) {
 
     if (!resolved) {
       const target = parsed.action === "set" ? `${parsed.model.provider}/${parsed.model.id}` : parsed.query;
-      const message = `Unknown model "${target}". Try: neon1..4, flash1..3, argon1..3, opus1..3, sonnet1..3, grok, or clear.`;
+      const message = `Unknown model "${target}". Try: neon1..4, helium1..4, hydrogen1..4, carbon1..3, orch, opus1..3, sonnet1..3, grok, or clear.`;
       setOverlayStatus(message, ctx);
       notify(ctx, message, "error");
       return false;
@@ -4492,19 +4637,7 @@ export default function (pi: ExtensionAPI) {
           const items = getBtwThinkingCompletions(argumentPrefix);
           return items.length > 0 ? items : null;
         }
-        const mFlagMatch = argumentPrefix.match(/^(?:--save\s+|-s\s+)?(?:-m|--model)\s+([^\s]*)$/);
-        if (mFlagMatch) {
-          const prefix = argumentPrefix.slice(0, argumentPrefix.length - (mFlagMatch[1]?.length ?? 0));
-          const items = getBtwModelCompletions(mFlagMatch[1] ?? "", lastUiContext).filter((i) => i.value !== "clear");
-          return items.length > 0
-            ? items.map((item) => ({
-                value: `${prefix}${item.value} `,
-                label: item.label,
-                description: item.description,
-              }))
-            : null;
-        }
-        return null;
+        return getBtwCommandFlagCompletions(argumentPrefix, lastUiContext);
       },
       handler: async (args, ctx) => {
         await dispatchBtwCommand(command.name === "side" ? "btw" : command.name, args, ctx);

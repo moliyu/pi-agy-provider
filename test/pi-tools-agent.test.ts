@@ -3063,10 +3063,17 @@ test("AgyDriverSession survives >90s compaction silence via compaction grace and
   const activities: Array<{ type: string; [k: string]: unknown }> = [];
   const childScript = `
     const fs = require("node:fs");
-    process.stdin.on("data", () => {
-      process.stdout.write(JSON.stringify({ event: "init", conversation_id: "${cid}" }) + "\\n");
-      fs.appendFileSync(${JSON.stringify(logPath)}, "I1105 08:00:01.000000 2 http_helpers.go:365] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: 0xabc\\n");
-      setTimeout(() => {
+    let started = false;
+    let finished = false;
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (chunk) => {
+      if (!started) {
+        started = true;
+        process.stdout.write(JSON.stringify({ event: "init", conversation_id: "${cid}" }) + "\\n");
+        fs.appendFileSync(${JSON.stringify(logPath)}, "I1105 08:00:01.000000 2 http_helpers.go:365] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: 0xabc\\n");
+      }
+      if (!finished && chunk.includes("FINISH_COMPACTION")) {
+        finished = true;
         process.stdout.write(JSON.stringify({
           event: "step_update",
           step_update: {
@@ -3097,9 +3104,18 @@ test("AgyDriverSession survives >90s compaction silence via compaction grace and
             usage: { input_tokens: 1418, cache_read_tokens: 10646, output_tokens: 622 }
           }
         }) + "\\n");
-      }, 280);
+      }
     });
   `;
+
+  let childProc: ReturnType<typeof spawn> | undefined;
+  let clockTimer: ReturnType<typeof setInterval> | undefined;
+  let finishPollTimer: ReturnType<typeof setInterval> | undefined;
+  let finishedCompaction = false;
+  t.after(() => {
+    if (clockTimer) clearInterval(clockTimer);
+    if (finishPollTimer) clearInterval(finishPollTimer);
+  });
 
   const outcome = await driver.run({
     prompt: "continue after tool",
@@ -3108,20 +3124,39 @@ test("AgyDriverSession survives >90s compaction silence via compaction grace and
     inactivityTimeoutMs: 70,
     onActivity: (act) => activities.push(act as unknown as { type: string; [k: string]: unknown }),
     spawnOverride: () => {
-      const clockTimer = setInterval(() => {
+      clockTimer = setInterval(() => {
         fakeNowMs += 1_000;
       }, 45);
       clockTimer.unref?.();
-      setTimeout(() => {
-        clearInterval(clockTimer);
+      const startedAt = Date.now();
+      // Wait deterministically for compaction grace to actually fire before writing
+      // the completed checkpoint and asking the fake child to finish the turn.
+      finishPollTimer = setInterval(() => {
+        if (finishedCompaction) return;
+        const sawCompactingGrace = driver
+          .snapshot()
+          .lifecycle.some((entry) => entry.includes("stall:compacting:"));
+        if (!sawCompactingGrace && Date.now() - startedAt < 2_500) return;
+        finishedCompaction = true;
+        if (finishPollTimer) {
+          clearInterval(finishPollTimer);
+          finishPollTimer = undefined;
+        }
+        if (clockTimer) {
+          clearInterval(clockTimer);
+          clockTimer = undefined;
+        }
         db.prepare(
           "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)",
         ).run(715, 23, 3, cpPayload);
-      }, 220);
-      return spawn(process.execPath, ["-e", childScript], {
+        childProc?.stdin?.write("FINISH_COMPACTION\n");
+      }, 10);
+      finishPollTimer.unref?.();
+      childProc = spawn(process.execPath, ["-e", childScript], {
         stdio: ["pipe", "pipe", "pipe"],
         detached: true,
       });
+      return childProc;
     },
   });
 

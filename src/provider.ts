@@ -248,6 +248,28 @@ interface ImagePart {
   [k: string]: unknown;
 }
 
+function detectHeifExtensionFromBytes(bytes: Buffer): "heic" | "heif" | undefined {
+  if (bytes.length < 12 || bytes.subarray(4, 8).toString("ascii") !== "ftyp") {
+    return undefined;
+  }
+  const major = bytes.subarray(8, 12).toString("ascii").toLowerCase();
+  const isHeicBrand = (brand: string) =>
+    brand === "heic" || brand === "heix" || brand === "hevc" || brand === "hevx";
+  const isHeifBrand = (brand: string) =>
+    brand === "mif1" || brand === "msf1" || brand === "heif";
+  if (isHeicBrand(major)) return "heic";
+
+  const boxSize = bytes.readUInt32BE(0);
+  const scanEnd = Math.min(bytes.length, boxSize >= 16 ? boxSize : bytes.length, 128);
+  let sawHeif = isHeifBrand(major);
+  for (let offset = 16; offset + 4 <= scanEnd; offset += 4) {
+    const brand = bytes.subarray(offset, offset + 4).toString("ascii").toLowerCase();
+    if (isHeicBrand(brand)) return "heic";
+    if (isHeifBrand(brand)) sawHeif = true;
+  }
+  return sawHeif ? "heif" : undefined;
+}
+
 function inferImageExtension(mimeType: string | undefined, bytes: Buffer): string {
   const normalized = (mimeType ?? "").toLowerCase().trim();
   if (normalized === "image/png") return "png";
@@ -255,6 +277,8 @@ function inferImageExtension(mimeType: string | undefined, bytes: Buffer): strin
   if (normalized === "image/gif") return "gif";
   if (normalized === "image/webp") return "webp";
   if (normalized === "image/bmp") return "bmp";
+  if (normalized === "image/heic") return "heic";
+  if (normalized === "image/heif") return "heif";
   if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
     return "png";
   }
@@ -271,6 +295,8 @@ function inferImageExtension(mimeType: string | undefined, bytes: Buffer): strin
   ) {
     return "webp";
   }
+  const heifExt = detectHeifExtensionFromBytes(bytes);
+  if (heifExt) return heifExt;
   return "png";
 }
 
@@ -284,6 +310,10 @@ function inferMimeTypeFromExtension(ext: string): string {
       return "image/webp";
     case "bmp":
       return "image/bmp";
+    case "heic":
+      return "image/heic";
+    case "heif":
+      return "image/heif";
     default:
       return "image/png";
   }
@@ -371,7 +401,7 @@ function persistUserImagePart(
 const MAX_REFERENCED_PROMPT_IMAGES = 8;
 const MAX_REFERENCED_PROMPT_IMAGE_BYTES = 10 * 1024 * 1024;
 const REFERENCED_IMAGE_PATH_RE =
-  /["']([^"'\r\n]+?\.(?:png|jpe?g|gif|webp|bmp))["']|(?<=^|[\s(\[:=])([^\s"'`<>()[\]{},;]+?\.(?:png|jpe?g|gif|webp|bmp))(?=$|[\s)\]}>,.;:!?'"`])/gi;
+  /["']([^"'\r\n]+?\.(?:png|jpe?g|gif|webp|bmp|heic|heif))["']|(?<=^|[\s(\[:=])([^\s"'`<>()[\]{},;]+?\.(?:png|jpe?g|gif|webp|bmp|heic|heif))(?=$|[\s)\]}>,.;:!?'"`])/gi;
 
 /**
  * Mask inline backtick code spans, fenced code blocks, and unclosed
@@ -466,13 +496,12 @@ function detectImageExtensionFromBytes(bytes: Buffer): string | undefined {
   if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
     return "bmp";
   }
-  return undefined;
+  return detectHeifExtensionFromBytes(bytes);
 }
 
-function resolvePromptImageCandidate(rawToken: string, cwd: string): string | undefined {
+function resolveSinglePromptPathToken(rawToken: string, cwd: string): string | undefined {
   let token = rawToken.trim();
   if (!token) return undefined;
-  if (token.startsWith("@")) token = token.slice(1);
   if (/^file:\/\//i.test(token)) {
     try {
       token = new URL(token).pathname;
@@ -486,6 +515,19 @@ function resolvePromptImageCandidate(rawToken: string, cwd: string): string | un
     token = path.join(homedir(), token.slice(2));
   }
   return path.isAbsolute(token) ? path.normalize(token) : path.resolve(cwd, token);
+}
+
+/**
+ * Resolve a referenced prompt path, honoring literal leading `@` entries first
+ * (matching Pi 1.11.0 #12758) before falling back to legacy `@path` mentions.
+ */
+function resolvePromptImageCandidate(rawToken: string, cwd: string): string | undefined {
+  const trimmed = rawToken.trim();
+  if (!trimmed) return undefined;
+  const literal = resolveSinglePromptPathToken(trimmed, cwd);
+  if (!trimmed.startsWith("@")) return literal;
+  if (literal && existsSync(literal)) return literal;
+  return resolveSinglePromptPathToken(trimmed.slice(1), cwd) ?? literal;
 }
 
 /**

@@ -66,6 +66,87 @@ function normalizeBridgeAnnotations(
   return undefined;
 }
 
+const COMPOSED_SCHEMA_KEYS = ["$ref", "allOf", "anyOf", "oneOf"] as const;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Sanitize bridged Pi tool schemas for `agy >= 1.6.4` strict MCP discovery:
+ * uncomposed object schemas whose `required` list references a field missing
+ * from `properties` (or set to `null`) are rejected and cause the tool to be
+ * disabled. Composed schemas (`$ref`, `allOf`, `anyOf`, `oneOf`) and objects
+ * with `additionalProperties: true` are preserved untouched.
+ */
+export function sanitizeBridgeInputSchema(schema: unknown): unknown {
+  if (Array.isArray(schema)) {
+    return schema.map(sanitizeBridgeInputSchema);
+  }
+  if (!isPlainRecord(schema)) {
+    return schema;
+  }
+
+  const out: Record<string, unknown> = { ...schema };
+
+  if (isPlainRecord(out.properties)) {
+    const cleanProps: Record<string, unknown> = {};
+    for (const [key, propSchema] of Object.entries(out.properties)) {
+      if (propSchema === null || propSchema === undefined) continue;
+      cleanProps[key] = sanitizeBridgeInputSchema(propSchema);
+    }
+    out.properties = cleanProps;
+  }
+
+  if (out.items !== undefined) {
+    out.items = sanitizeBridgeInputSchema(out.items);
+  }
+  if (Array.isArray(out.prefixItems)) {
+    out.prefixItems = out.prefixItems.map(sanitizeBridgeInputSchema);
+  }
+  if (isPlainRecord(out.additionalProperties)) {
+    out.additionalProperties = sanitizeBridgeInputSchema(out.additionalProperties);
+  }
+  for (const key of ["allOf", "anyOf", "oneOf"] as const) {
+    if (Array.isArray(out[key])) {
+      out[key] = (out[key] as unknown[]).map(sanitizeBridgeInputSchema);
+    }
+  }
+  for (const defsKey of ["$defs", "definitions"] as const) {
+    if (isPlainRecord(out[defsKey])) {
+      const cleanDefs: Record<string, unknown> = {};
+      for (const [key, defSchema] of Object.entries(out[defsKey] as Record<string, unknown>)) {
+        cleanDefs[key] = sanitizeBridgeInputSchema(defSchema);
+      }
+      out[defsKey] = cleanDefs;
+    }
+  }
+
+  const isComposed = COMPOSED_SCHEMA_KEYS.some((key) => out[key] !== undefined);
+  const allowsAdditional = out.additionalProperties === true;
+  if (!isComposed && !allowsAdditional && Array.isArray(out.required)) {
+    const props = isPlainRecord(out.properties) ? out.properties : undefined;
+    if (!props) {
+      delete out.required;
+    } else {
+      const validRequired = out.required.filter(
+        (key): key is string =>
+          typeof key === "string" &&
+          Object.prototype.hasOwnProperty.call(props, key) &&
+          props[key] !== null &&
+          props[key] !== undefined,
+      );
+      if (validRequired.length > 0) {
+        out.required = validRequired;
+      } else {
+        delete out.required;
+      }
+    }
+  }
+
+  return out;
+}
+
 function buildBridgeToolEntry(
   prefixedName: string,
   description: string,
@@ -76,7 +157,7 @@ function buildBridgeToolEntry(
   return {
     name: prefixedName,
     description,
-    inputSchema,
+    inputSchema: sanitizeBridgeInputSchema(inputSchema),
     ...(annotations ? { annotations } : {}),
     ...(EAGER_BRIDGE_TOOL_SET.has(prefixedName)
       ? { _meta: { "antigravity/alwaysLoad": true as const } }

@@ -371,6 +371,7 @@ type BtwSessionRuntime = {
   promptQueue: Promise<void>;
   hasExtensions: boolean;
   workspace?: BtwSshWorkspace;
+  modelRuntime?: ModelRuntime;
   workspaceIdentity: string;
   /** Main-session user turns present when this child was seeded; used to flag stale context. */
   mainTurnsAtSeed: number;
@@ -459,6 +460,23 @@ function createBtwResourceLoader(
   };
 
   return resourceLoader;
+}
+
+/**
+ * Dispose a child BTW `ModelRuntime` when supported (`Pi >= 1.11.0`, #11692),
+ * stopping background catalog refreshes and waiting for in-flight OAuth
+ * credential writes before release. Safely no-ops on older Pi releases.
+ */
+export async function disposeBtwModelRuntime(
+  modelRuntime: ModelRuntime | { dispose?: () => Promise<void> | void } | undefined,
+): Promise<void> {
+  const disposable = modelRuntime as { dispose?: () => Promise<void> | void } | undefined;
+  if (!disposable || typeof disposable.dispose !== "function") return;
+  try {
+    await disposable.dispose();
+  } catch {
+    // Best-effort cleanup during child session disposal.
+  }
 }
 
 async function createBtwModelRuntimeOptions(
@@ -3253,10 +3271,15 @@ export default function (pi: ExtensionAPI) {
 
     clearBtwSessionSubscriptions(current);
     await requestBtwSessionAbort(current);
-    await disposeChildSession(current.session, current.hasExtensions, current.workspace);
+    await disposeChildSession(current.session, current.hasExtensions, current.workspace, current.modelRuntime);
   }
 
-  async function disposeChildSession(session: AgentSession, hasExtensions: boolean, workspace?: BtwSshWorkspace): Promise<void> {
+  async function disposeChildSession(
+    session: AgentSession,
+    hasExtensions: boolean,
+    workspace?: BtwSshWorkspace,
+    modelRuntime?: ModelRuntime,
+  ): Promise<void> {
     try {
       if (hasExtensions) {
         await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
@@ -3265,7 +3288,11 @@ export default function (pi: ExtensionAPI) {
       try {
         session.dispose();
       } finally {
-        await workspace?.dispose();
+        try {
+          await workspace?.dispose();
+        } finally {
+          await disposeBtwModelRuntime(modelRuntime);
+        }
       }
     }
   }
@@ -3460,56 +3487,64 @@ export default function (pi: ExtensionAPI) {
       projectTrusted: ctx.isProjectTrusted(),
     });
     const modelRuntimeOptions = await createBtwModelRuntimeOptions(ctx, settings.model);
-    const extensionResources = sources.length > 0 ? await loadBtwExtensionResources({
-      cwd: ctx.cwd,
-      agentDir,
-      sources,
-      parentExtensionPaths: [
-        ...pi.getAllTools().map((tool) => tool.sourceInfo.path),
-        ...pi.getCommands().flatMap((command) => command.sourceInfo ? [command.sourceInfo.path] : []),
-      ],
-    }) : undefined;
-    const sessionManager = SessionManager.inMemory(ctx.cwd);
-    const { messages: seedMessages, sideThreadStartIndex } = buildBtwSeedState(ctx, pendingThread, mode, settings.model);
-
-    // The session manager is the source of provider context. Seed it before
-    // creating the AgentSession so its initial context includes these messages.
-    for (const message of seedMessages) {
-      sessionManager.appendMessage(message);
-    }
-
-    const builtinTools = BTW_TOOLS_BY_MODE[mode];
-    const workspaceMode = await readBtwWorkspaceMode({ cwd: ctx.cwd, agentDir, projectTrusted: ctx.isProjectTrusted() });
-    const workspace = workspaceMode === "ssh" ? await createBtwSshWorkspace(pi, ctx, mode === "readonly") : undefined;
-    const workspaceIdentity = workspace?.identity ?? `local:${ctx.cwd}`;
-    if (pendingThread.some((entry) => (entry.workspaceIdentity ?? `local:${ctx.cwd}`) !== workspaceIdentity)) {
-      await workspace?.dispose();
-      throw new Error("BTW workspace differs from its saved thread. Run /btw:clear before continuing.");
-    }
-    let childSession: AgentSession | undefined;
-    const sessionOptions: CreateAgentSessionOptions = {
-      cwd: ctx.cwd,
-      sessionManager,
-      model: settings.model,
-      ...modelRuntimeOptions,
-      thinkingLevel: settings.thinkingLevel,
-      ...(workspace ? { customTools: workspace.tools } : {}),
-      // Extension sessions need a live registry for tools registered at startup
-      // or later. Read-only sessions keep the structural built-in allowlist.
-      ...(extensionResources ? { noTools: "builtin" as const } : { tools: [...builtinTools] }),
-      resourceLoader: createBtwResourceLoader(
-        ctx, () => childSession?.getActiveToolNames() ?? builtinTools, [BTW_SYSTEM_PROMPT], extensionResources, workspace?.label,
-      ),
-    };
+    let extensionResources: Awaited<ReturnType<typeof loadBtwExtensionResources>> | undefined;
+    let workspace: BtwSshWorkspace | undefined;
+    let workspaceIdentity: string;
     let created: Awaited<ReturnType<typeof createAgentSession>>;
+    let sideThreadStartIndex: number;
+    const builtinTools = BTW_TOOLS_BY_MODE[mode];
     try {
+      extensionResources = sources.length > 0 ? await loadBtwExtensionResources({
+        cwd: ctx.cwd,
+        agentDir,
+        sources,
+        parentExtensionPaths: [
+          ...pi.getAllTools().map((tool) => tool.sourceInfo.path),
+          ...pi.getCommands().flatMap((command) => command.sourceInfo ? [command.sourceInfo.path] : []),
+        ],
+      }) : undefined;
+      const sessionManager = SessionManager.inMemory(ctx.cwd);
+      const seedState = buildBtwSeedState(ctx, pendingThread, mode, settings.model);
+      sideThreadStartIndex = seedState.sideThreadStartIndex;
+
+      // The session manager is the source of provider context. Seed it before
+      // creating the AgentSession so its initial context includes these messages.
+      for (const message of seedState.messages) {
+        sessionManager.appendMessage(message);
+      }
+
+      const workspaceMode = await readBtwWorkspaceMode({ cwd: ctx.cwd, agentDir, projectTrusted: ctx.isProjectTrusted() });
+      workspace = workspaceMode === "ssh" ? await createBtwSshWorkspace(pi, ctx, mode === "readonly") : undefined;
+      workspaceIdentity = workspace?.identity ?? `local:${ctx.cwd}`;
+      if (pendingThread.some((entry) => (entry.workspaceIdentity ?? `local:${ctx.cwd}`) !== workspaceIdentity)) {
+        throw new Error("BTW workspace differs from its saved thread. Run /btw:clear before continuing.");
+      }
+      let childSession: AgentSession | undefined;
+      const sessionOptions: CreateAgentSessionOptions = {
+        cwd: ctx.cwd,
+        sessionManager,
+        model: settings.model,
+        ...modelRuntimeOptions,
+        thinkingLevel: settings.thinkingLevel,
+        ...(workspace ? { customTools: workspace.tools } : {}),
+        // Extension sessions need a live registry for tools registered at startup
+        // or later. Read-only sessions keep the structural built-in allowlist.
+        ...(extensionResources ? { noTools: "builtin" as const } : { tools: [...builtinTools] }),
+        resourceLoader: createBtwResourceLoader(
+          ctx, () => childSession?.getActiveToolNames() ?? builtinTools, [BTW_SYSTEM_PROMPT], extensionResources, workspace?.label,
+        ),
+      };
       created = await createAgentSession(sessionOptions);
+      childSession = created.session;
     } catch (error) {
-      await workspace?.dispose();
+      try {
+        await workspace?.dispose();
+      } finally {
+        await disposeBtwModelRuntime(modelRuntimeOptions.modelRuntime);
+      }
       throw error;
     }
     const { session, extensionsResult } = created;
-    childSession = session;
     const hasExtensions = !!extensionResources;
     if (hasExtensions) {
       try {
@@ -3546,13 +3581,13 @@ export default function (pi: ExtensionAPI) {
         try {
           await session.abort();
         } finally {
-          await disposeChildSession(session, true, workspace);
+          await disposeChildSession(session, true, workspace, modelRuntimeOptions.modelRuntime);
         }
         throw error;
       }
     }
 
-    return { session, mode, subscriptions: new Set(), sideThreadStartIndex, promptQueue: Promise.resolve(), hasExtensions, workspace, workspaceIdentity, mainTurnsAtSeed: countMainUserTurns(ctx) };
+    return { session, mode, subscriptions: new Set(), sideThreadStartIndex, promptQueue: Promise.resolve(), hasExtensions, workspace, modelRuntime: modelRuntimeOptions.modelRuntime, workspaceIdentity, mainTurnsAtSeed: countMainUserTurns(ctx) };
   }
 
   /** Notice when the BTW child's seeded main context is several user turns behind the main session. */
@@ -4474,7 +4509,13 @@ export default function (pi: ExtensionAPI) {
       tools: [],
       resourceLoader: createBtwResourceLoader(ctx, [], [BTW_SUMMARIZE_SYSTEM_PROMPT]),
     };
-    const { session } = await createAgentSession(sessionOptions);
+    let session: AgentSession;
+    try {
+      ({ session } = await createAgentSession(sessionOptions));
+    } catch (error) {
+      await disposeBtwModelRuntime(modelRuntimeOptions.modelRuntime);
+      throw error;
+    }
 
     try {
       await session.prompt(formatThread(thread), { source: "extension" });
@@ -4497,7 +4538,11 @@ export default function (pi: ExtensionAPI) {
       } catch {
         // Ignore abort errors during summarize session shutdown.
       }
-      session.dispose();
+      try {
+        session.dispose();
+      } finally {
+        await disposeBtwModelRuntime(modelRuntimeOptions.modelRuntime);
+      }
     }
   }
 

@@ -19,6 +19,8 @@ const MEDIA_TYPES: Record<string, AgyArtifact["mediaType"]> = {
   jpeg: "image",
   gif: "image",
   webp: "image",
+  heic: "image",
+  heif: "image",
   svg: "image",
   mp3: "audio",
   wav: "audio",

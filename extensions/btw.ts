@@ -14,6 +14,7 @@ import {
   type ExtensionCommandContext,
   type ExtensionContext,
   type ResourceLoader,
+  type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import {
   type AssistantMessage,
@@ -48,6 +49,11 @@ import {
   CONSULT_COMPLETION_ALIASES,
   CONSULT_MODEL_ALIASES,
 } from "../lib/models.ts";
+import {
+  boundCompactionSummaryFileLists,
+  cleanAgyCheckpointSummary,
+  extractAgyCompactionEntrySummary,
+} from "../lib/agy-compaction.ts";
 import { AGY_BTW_INTERCEPT_EVENT, type AgyBtwInterceptPayload } from "../lib/subagents.ts";
 
 export const IMAGE_COMPRESS_TRANSFORM_INPUT_EVENT = "pi-img-compress:transform-input";
@@ -1034,6 +1040,10 @@ const BTW_TOOLS_BY_MODE: Record<BtwThreadMode, readonly string[]> = {
   readonly: ["read", "grep", "find", "ls"],
 };
 
+const BTW_AGY_COMPACTION_SUMMARY_PREFIX =
+  "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
+const BTW_AGY_COMPACTION_SUMMARY_SUFFIX = "\n</summary>";
+
 function withoutParentToolDeclarations(message: Message): Message {
   if ((message as { role: string }).role !== "system") return message;
   const { toolsAdded: _added, toolsRemoved: _removed, ...rest } = message as Message & {
@@ -1041,6 +1051,140 @@ function withoutParentToolDeclarations(message: Message): Message {
     toolsRemoved?: unknown;
   };
   return rest as Message;
+}
+
+function buildActiveSessionPath(entries: SessionEntry[], leafId: string | null): SessionEntry[] | null {
+  if (leafId === null || entries.length === 0) {
+    return [];
+  }
+  const byId = new Map<string, SessionEntry>();
+  for (const entry of entries) {
+    if (entry && typeof entry === "object" && typeof entry.id === "string") {
+      byId.set(entry.id, entry);
+    }
+  }
+  const leaf = (leafId ? byId.get(leafId) : undefined) ?? entries[entries.length - 1];
+  if (!leaf || typeof leaf.id !== "string") {
+    return null;
+  }
+  const path: SessionEntry[] = [];
+  const visited = new Set<string>();
+  let current: SessionEntry | undefined = leaf;
+  while (current && typeof current.id === "string" && !visited.has(current.id)) {
+    visited.add(current.id);
+    path.push(current);
+    current = current.parentId ? byId.get(current.parentId) : undefined;
+  }
+  path.reverse();
+  return path;
+}
+
+/**
+ * Build the main-session context messages seeded into a BTW child session.
+ * When the active branch has a `pi-agy-compaction` summary newer than any Pi
+ * native `compaction` entry, replace pre-checkpoint raw history with that
+ * summary plus post-checkpoint messages so non-Antigravity BTW models (such as
+ * OpenAI/Anthropic) do not inherit multi-million-token uncompacted history.
+ */
+export function buildScopedBtwContextMessages(entries: SessionEntry[], leafId: string | null): Message[] {
+  const path = buildActiveSessionPath(entries, leafId);
+  if (path && path.length > 0) {
+    let lastNativeCompactionIdx = -1;
+    for (let i = 0; i < path.length; i++) {
+      if (path[i]?.type === "compaction") {
+        lastNativeCompactionIdx = i;
+      }
+    }
+
+    let checkpointIdx = -1;
+    let checkpointSummary: string | undefined;
+    for (let i = path.length - 1; i > lastNativeCompactionIdx; i--) {
+      const rawSummary = extractAgyCompactionEntrySummary(path[i]);
+      if (!rawSummary) continue;
+      const cleaned = cleanAgyCheckpointSummary(rawSummary);
+      if (cleaned) {
+        checkpointIdx = i;
+        checkpointSummary = cleaned;
+        break;
+      }
+    }
+
+    if (checkpointIdx >= 0 && checkpointSummary) {
+      const checkpointRecord = path[checkpointIdx] as {
+        timestamp?: unknown;
+        data?: { detectedAt?: unknown };
+      };
+      const parsedEntryTs =
+        typeof checkpointRecord.timestamp === "string" ? Date.parse(checkpointRecord.timestamp) : Number.NaN;
+      const parsedDetectedTs =
+        typeof checkpointRecord.data?.detectedAt === "string"
+          ? Date.parse(checkpointRecord.data.detectedAt)
+          : Number.NaN;
+      const summaryTimestamp = Number.isFinite(parsedEntryTs)
+        ? parsedEntryTs
+        : Number.isFinite(parsedDetectedTs)
+          ? parsedDetectedTs
+          : Date.now();
+      const boundedSummary = boundCompactionSummaryFileLists(checkpointSummary);
+      const summaryMessage: UserMessage = {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: `${BTW_AGY_COMPACTION_SUMMARY_PREFIX}${boundedSummary}${BTW_AGY_COMPACTION_SUMMARY_SUFFIX}`,
+          },
+        ],
+        timestamp: summaryTimestamp,
+      };
+
+      const postEntries = path.slice(checkpointIdx + 1);
+      if (postEntries.length === 0) {
+        return [summaryMessage];
+      }
+
+      const scopedEntries: SessionEntry[] = postEntries.map((entry, idx) =>
+        idx === 0 ? ({ ...entry, parentId: null } as SessionEntry) : entry,
+      );
+      const scopedLeafId = scopedEntries[scopedEntries.length - 1]?.id ?? null;
+      const rawPostMessages = (buildSessionContext(scopedEntries, scopedLeafId).messages as Message[])
+        .filter((message) => !isVisibleBtwMessage(message))
+        .map(withoutParentToolDeclarations);
+
+      const seenToolCallIds = new Set<string>();
+      const sanitizedPostMessages: Message[] = [];
+      for (const message of rawPostMessages) {
+        if (message.role === "assistant") {
+          const assistantMessage = message as AssistantMessage;
+          if (
+            assistantMessage.stopReason !== "error" &&
+            assistantMessage.stopReason !== "aborted" &&
+            Array.isArray(assistantMessage.content)
+          ) {
+            for (const block of assistantMessage.content) {
+              if (block && typeof block === "object" && block.type === "toolCall" && typeof block.id === "string") {
+                seenToolCallIds.add(block.id);
+              }
+            }
+          }
+          sanitizedPostMessages.push(message);
+          continue;
+        }
+        if (message.role === "toolResult") {
+          const toolCallId = (message as { toolCallId?: unknown }).toolCallId;
+          if (typeof toolCallId !== "string" || !seenToolCallIds.has(toolCallId)) {
+            continue;
+          }
+        }
+        sanitizedPostMessages.push(message);
+      }
+
+      return [summaryMessage, ...sanitizedPostMessages];
+    }
+  }
+
+  return (buildSessionContext(entries, leafId).messages as Message[])
+    .filter((message) => !isVisibleBtwMessage(message))
+    .map(withoutParentToolDeclarations);
 }
 
 function buildBtwSeedState(
@@ -1054,9 +1198,7 @@ function buildBtwSeedState(
   if (mode === "contextual" || mode === "readonly") {
     try {
       messages.push(
-        ...(buildSessionContext(ctx.sessionManager.getEntries(), ctx.sessionManager.getLeafId()).messages as Message[]).filter(
-          (message) => !isVisibleBtwMessage(message),
-        ).map(withoutParentToolDeclarations),
+        ...buildScopedBtwContextMessages(ctx.sessionManager.getEntries(), ctx.sessionManager.getLeafId()),
       );
     } catch {
       messages.push(
@@ -2090,15 +2232,103 @@ export function buildOverlayTranscript(
   return lines;
 }
 
-function getLastAssistantMessage(session: AgentSession): AssistantMessage | null {
-  for (let i = session.state.messages.length - 1; i >= 0; i--) {
-    const message = session.state.messages[i];
-    if (message.role === "assistant") {
-      return message as AssistantMessage;
-    }
-  }
+export interface BtwPromptResult {
+  response: AssistantMessage | null;
+  aborted: boolean;
+  errorMessage?: string;
+}
 
-  return null;
+export interface BtwPromptResultTracker {
+  onEvent(event: AgentSessionEvent): void;
+  resolve(): BtwPromptResult;
+}
+
+/**
+ * Track the outcome of a single `session.prompt()` call via live session events.
+ * Prevents reading stale seeded assistant messages when Pi omits a failed overflow
+ * attempt from `session.state.messages` and auto-compaction fails without throwing.
+ */
+export function createBtwPromptResultTracker(): BtwPromptResultTracker {
+  let lastAssistantMessage: AssistantMessage | null = null;
+  let lastCompactionError: string | undefined;
+  let compactionAborted = false;
+  let lastRetryError: string | undefined;
+
+  return {
+    onEvent(event: AgentSessionEvent): void {
+      if (
+        (event.type === "message_end" || event.type === "turn_end") &&
+        event.message.role === "assistant"
+      ) {
+        const assistantMessage = event.message as AssistantMessage;
+        lastAssistantMessage = assistantMessage;
+        if (assistantMessage.stopReason !== "error" && assistantMessage.stopReason !== "aborted") {
+          lastCompactionError = undefined;
+          compactionAborted = false;
+          lastRetryError = undefined;
+        }
+        return;
+      }
+
+      if (event.type === "compaction_end") {
+        const hasValidResponse =
+          lastAssistantMessage !== null &&
+          lastAssistantMessage.stopReason !== "error" &&
+          lastAssistantMessage.stopReason !== "aborted";
+        if (hasValidResponse) {
+          return;
+        }
+        if (event.aborted) {
+          compactionAborted = true;
+        }
+        if (event.errorMessage) {
+          lastCompactionError = event.errorMessage;
+        }
+        return;
+      }
+
+      if (event.type === "auto_retry_end") {
+        if (event.success) {
+          lastRetryError = undefined;
+        } else if (event.finalError) {
+          lastRetryError = event.finalError;
+        }
+      }
+    },
+
+    resolve(): BtwPromptResult {
+      if (!lastAssistantMessage) {
+        if (compactionAborted) {
+          return { response: null, aborted: true };
+        }
+        return {
+          response: null,
+          aborted: false,
+          errorMessage: lastCompactionError || lastRetryError || "BTW request finished without a response.",
+        };
+      }
+
+      if (lastAssistantMessage.stopReason === "aborted" || compactionAborted) {
+        return { response: lastAssistantMessage, aborted: true };
+      }
+
+      if (lastAssistantMessage.stopReason === "error") {
+        const parts = [
+          lastAssistantMessage.errorMessage?.trim(),
+          lastCompactionError?.trim(),
+          lastRetryError?.trim(),
+        ].filter((part): part is string => Boolean(part));
+        const uniqueParts = [...new Set(parts)];
+        return {
+          response: lastAssistantMessage,
+          aborted: false,
+          errorMessage: uniqueParts.length > 0 ? uniqueParts.join(" | ") : "BTW request failed.",
+        };
+      }
+
+      return { response: lastAssistantMessage, aborted: false };
+    },
+  };
 }
 
 type BtwHandoffExchange = {
@@ -3211,6 +3441,25 @@ export default function (pi: ExtensionAPI) {
 
     if (event.type === "tool_execution_end") {
       setOverlayStatus(sessionRuntime.session.isStreaming ? `⏳ running tool: ${event.toolName}` : "⏳ streaming...", ctx);
+      return;
+    }
+
+    if (event.type === "compaction_start") {
+      setOverlayStatus("⏳ compacting BTW context...", ctx);
+      return;
+    }
+
+    if (event.type === "compaction_end") {
+      if (event.willRetry) {
+        setOverlayStatus("⏳ retrying after compaction...", ctx);
+      } else if (event.errorMessage) {
+        setOverlayStatus(`⚠ compaction failed: ${event.errorMessage}`, ctx);
+      }
+      return;
+    }
+
+    if (event.type === "auto_retry_start") {
+      setOverlayStatus(`⏳ retrying (${event.attempt}/${event.maxAttempts})...`, ctx);
       return;
     }
 
@@ -4380,27 +4629,33 @@ export default function (pi: ExtensionAPI) {
 
     try {
       sessionRuntime.workspace?.assertCurrent();
-      await session.prompt(question, {
-        source: "extension",
-        ...(images?.length ? { images } : {}),
+      const promptTracker = createBtwPromptResultTracker();
+      const unsubscribePromptTracker = session.subscribe((event) => {
+        promptTracker.onEvent(event);
       });
+      try {
+        await session.prompt(question, {
+          source: "extension",
+          ...(images?.length ? { images } : {}),
+        });
+      } finally {
+        unsubscribePromptTracker();
+      }
       if (!isCurrentGeneration()) {
         return;
       }
 
-      const response = getLastAssistantMessage(session);
-      if (!response) {
-        throw new Error("BTW request finished without a response.");
-      }
-      if (response.stopReason === "aborted") {
+      const promptResult = promptTracker.resolve();
+      if (promptResult.aborted) {
         const abortedTurnId = transcriptState.currentTurnId ?? transcriptState.lastTurnId;
         finishTranscriptTurn(transcriptState, abortedTurnId, "aborted");
         setOverlayStatus("⏹ Aborted. Press Esc or Ctrl+C again to dismiss the BTW overlay.", ctx);
         return;
       }
-      if (response.stopReason === "error") {
-        throw new Error(response.errorMessage || "BTW request failed.");
+      if (promptResult.errorMessage || !promptResult.response) {
+        throw new Error(promptResult.errorMessage || "BTW request finished without a response.");
       }
+      const response = promptResult.response;
 
       const completedTurnId = transcriptState.lastTurnId ?? transcriptState.currentTurnId;
       const streamedThinking =
@@ -4518,20 +4773,25 @@ export default function (pi: ExtensionAPI) {
     }
 
     try {
-      await session.prompt(formatThread(thread), { source: "extension" });
+      const promptTracker = createBtwPromptResultTracker();
+      const unsubscribePromptTracker = session.subscribe((event) => {
+        promptTracker.onEvent(event);
+      });
+      try {
+        await session.prompt(formatThread(thread), { source: "extension" });
+      } finally {
+        unsubscribePromptTracker();
+      }
 
-      const response = getLastAssistantMessage(session);
-      if (!response) {
-        throw new Error("BTW summarize finished without a response.");
-      }
-      if (response.stopReason === "error") {
-        throw new Error(response.errorMessage || "Failed to summarize BTW thread.");
-      }
-      if (response.stopReason === "aborted") {
+      const promptResult = promptTracker.resolve();
+      if (promptResult.aborted) {
         throw new Error("BTW summarize aborted.");
       }
+      if (promptResult.errorMessage || !promptResult.response) {
+        throw new Error(promptResult.errorMessage || "BTW summarize finished without a response.");
+      }
 
-      return extractAnswer(response);
+      return extractAnswer(promptResult.response);
     } finally {
       try {
         await session.abort();

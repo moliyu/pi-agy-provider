@@ -12,11 +12,16 @@ export function createPrivateMcpConfig(root = piConfigDir("antigravity/bridges")
   const serverName = `pi-${id.replaceAll("-", "").slice(0, 12)}`;
   const directory = path.join(root, id);
   const agentsDirectory = path.join(directory, ".agents");
+  let writtenSignature: string | undefined;
 
   return {
     serverName,
     directory,
     async write(url: string, token: string): Promise<void> {
+      const tools = await getEagerPiBridgeToolsConfigAsync();
+      const nextSignature = `${url}\0${token}\0${Object.keys(tools).join(",")}`;
+      if (writtenSignature === nextSignature) return;
+      writtenSignature = undefined;
       await mkdir(agentsDirectory, { recursive: true, mode: 0o700 });
       await writeFile(
         path.join(agentsDirectory, "mcp_config.json"),
@@ -27,7 +32,7 @@ export function createPrivateMcpConfig(root = piConfigDir("antigravity/bridges")
                 url,
                 serverUrl: url,
                 headers: { "x-pi-bridge-token": token },
-                tools: await getEagerPiBridgeToolsConfigAsync(),
+                tools,
               },
             },
           },
@@ -36,11 +41,14 @@ export function createPrivateMcpConfig(root = piConfigDir("antigravity/bridges")
         )}\n`,
         { mode: 0o600 },
       );
+      writtenSignature = nextSignature;
     },
     async remove(): Promise<void> {
+      writtenSignature = undefined;
       await rm(directory, { recursive: true, force: true });
     },
     removeSync(): void {
+      writtenSignature = undefined;
       try {
         rmSync(directory, { recursive: true, force: true });
       } catch {

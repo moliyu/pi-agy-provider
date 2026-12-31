@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync, rmSync } from "node:fs";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { readFileSync, rmSync, statSync } from "node:fs";
+import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { PI_TOOLS_AGENT_DESCRIPTION, piToolsAgentPrompt } from "./prompt.ts";
 
 /** Core Pi tools marked eager so agy registers them as direct native tool declarations without lazy schema reads. */
@@ -57,7 +58,7 @@ export const EAGER_PI_BRIDGE_TOOLS_CONFIG: Record<string, { eager: true }> = Obj
 
 const BRIDGE_TOOL_PREFIX = "pi__";
 
-function resolvePiAgentDir(env: NodeJS.ProcessEnv = process.env): string {
+function resolvePiAgentDir(env: NodeJS.ProcessEnv): string {
   const raw = env.PI_CODING_AGENT_DIR?.trim();
   if (!raw) return path.join(homedir(), ".pi", "agent");
   if (raw === "~") return homedir();
@@ -67,8 +68,11 @@ function resolvePiAgentDir(env: NodeJS.ProcessEnv = process.env): string {
   return raw;
 }
 
-export function resolvePiAgentSettingsFile(env: NodeJS.ProcessEnv = process.env): string {
-  return path.join(resolvePiAgentDir(env), "settings.json");
+export function resolvePiAgentSettingsFile(env?: NodeJS.ProcessEnv): string {
+  if (env !== undefined) {
+    return path.join(resolvePiAgentDir(env), "settings.json");
+  }
+  return path.join(getAgentDir(), "settings.json");
 }
 
 function normalizeEagerBridgeToolName(raw: unknown): string | undefined {
@@ -97,10 +101,74 @@ function parseConfiguredEagerBridgeToolsFromSettingsText(text: string): string[]
   return out;
 }
 
+interface CachedSettingsEagerTools {
+  settingsFile: string;
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  tools: readonly string[];
+}
+
+let cachedSettingsEagerTools: CachedSettingsEagerTools | undefined;
+let eagerSettingsDiskReadCount = 0;
+
+/** Test diagnostics counter for verifying stat-cached `settings.json` reads off hot paths. */
+export function getEagerSettingsDiskReadCount(): number {
+  return eagerSettingsDiskReadCount;
+}
+
+function matchesSettingsStatCache(
+  cache: CachedSettingsEagerTools | undefined,
+  settingsFile: string,
+  st: { ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint },
+): cache is CachedSettingsEagerTools {
+  return Boolean(
+    cache &&
+      cache.settingsFile === settingsFile &&
+      cache.ino === st.ino &&
+      cache.size === st.size &&
+      cache.mtimeNs === st.mtimeNs &&
+      cache.ctimeNs === st.ctimeNs,
+  );
+}
+
 export function readConfiguredEagerBridgeToolsFromSettings(settingsFile: string): string[] {
+  let st: { ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint };
   try {
-    return parseConfiguredEagerBridgeToolsFromSettingsText(readFileSync(settingsFile, "utf8"));
+    st = statSync(settingsFile, { bigint: true });
   } catch {
+    if (cachedSettingsEagerTools?.settingsFile === settingsFile) {
+      cachedSettingsEagerTools = undefined;
+    }
+    return [];
+  }
+  if (matchesSettingsStatCache(cachedSettingsEagerTools, settingsFile, st)) {
+    return [...cachedSettingsEagerTools.tools];
+  }
+  try {
+    eagerSettingsDiskReadCount += 1;
+    const tools = parseConfiguredEagerBridgeToolsFromSettingsText(
+      readFileSync(settingsFile, "utf8"),
+    );
+    cachedSettingsEagerTools = {
+      settingsFile,
+      ino: st.ino,
+      size: st.size,
+      mtimeNs: st.mtimeNs,
+      ctimeNs: st.ctimeNs,
+      tools,
+    };
+    return [...tools];
+  } catch {
+    cachedSettingsEagerTools = {
+      settingsFile,
+      ino: st.ino,
+      size: st.size,
+      mtimeNs: st.mtimeNs,
+      ctimeNs: st.ctimeNs,
+      tools: [],
+    };
     return [];
   }
 }
@@ -108,9 +176,41 @@ export function readConfiguredEagerBridgeToolsFromSettings(settingsFile: string)
 export async function readConfiguredEagerBridgeToolsFromSettingsAsync(
   settingsFile: string,
 ): Promise<string[]> {
+  let st: { ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint };
   try {
-    return parseConfiguredEagerBridgeToolsFromSettingsText(await readFile(settingsFile, "utf8"));
+    st = await stat(settingsFile, { bigint: true });
   } catch {
+    if (cachedSettingsEagerTools?.settingsFile === settingsFile) {
+      cachedSettingsEagerTools = undefined;
+    }
+    return [];
+  }
+  if (matchesSettingsStatCache(cachedSettingsEagerTools, settingsFile, st)) {
+    return [...cachedSettingsEagerTools.tools];
+  }
+  try {
+    eagerSettingsDiskReadCount += 1;
+    const tools = parseConfiguredEagerBridgeToolsFromSettingsText(
+      await readFile(settingsFile, "utf8"),
+    );
+    cachedSettingsEagerTools = {
+      settingsFile,
+      ino: st.ino,
+      size: st.size,
+      mtimeNs: st.mtimeNs,
+      ctimeNs: st.ctimeNs,
+      tools,
+    };
+    return [...tools];
+  } catch {
+    cachedSettingsEagerTools = {
+      settingsFile,
+      ino: st.ino,
+      size: st.size,
+      mtimeNs: st.mtimeNs,
+      ctimeNs: st.ctimeNs,
+      tools: [],
+    };
     return [];
   }
 }
@@ -154,8 +254,8 @@ export interface EagerPiBridgeToolsOptions {
  * accepted and normalized to `pi__<name>` with duplicates removed.
  */
 export function getEagerPiBridgeTools(options?: EagerPiBridgeToolsOptions): string[] {
+  const settingsFile = options?.settingsFile ?? resolvePiAgentSettingsFile(options?.env);
   const env = options?.env ?? process.env;
-  const settingsFile = options?.settingsFile ?? resolvePiAgentSettingsFile(env);
   return mergeEagerPiBridgeTools(
     readConfiguredEagerBridgeToolsFromSettings(settingsFile),
     env.PI_ANTIGRAVITY_EAGER_BRIDGE_TOOLS,
@@ -166,8 +266,8 @@ export function getEagerPiBridgeTools(options?: EagerPiBridgeToolsOptions): stri
 export async function getEagerPiBridgeToolsAsync(
   options?: EagerPiBridgeToolsOptions,
 ): Promise<string[]> {
+  const settingsFile = options?.settingsFile ?? resolvePiAgentSettingsFile(options?.env);
   const env = options?.env ?? process.env;
-  const settingsFile = options?.settingsFile ?? resolvePiAgentSettingsFile(env);
   return mergeEagerPiBridgeTools(
     await readConfiguredEagerBridgeToolsFromSettingsAsync(settingsFile),
     env.PI_ANTIGRAVITY_EAGER_BRIDGE_TOOLS,
@@ -211,6 +311,7 @@ export function createPiToolsAgent(
   const acpDirectory = acpAgentRoot ? path.join(acpAgentRoot, name) : undefined;
   let prepared = false;
   let preparedSignature: string | undefined;
+  let lastIncludeUpdateSteps = false;
 
   return {
     name,
@@ -219,7 +320,10 @@ export function createPiToolsAgent(
       bridge: PiToolsAgentBridge,
       options?: { includeUpdateSteps?: boolean },
     ): Promise<void> {
-      const includeUpdateSteps = Boolean(options?.includeUpdateSteps);
+      const includeUpdateSteps =
+        options?.includeUpdateSteps !== undefined
+          ? Boolean(options.includeUpdateSteps)
+          : lastIncludeUpdateSteps;
       const eagerToolsConfig = await getEagerPiBridgeToolsConfigAsync();
       const nextSignature = `${bridge.serverName}\0${bridge.url}\0${bridge.token}\0${includeUpdateSteps ? "1" : "0"}\0${Object.keys(eagerToolsConfig).join(",")}`;
       if (prepared && preparedSignature === nextSignature) return;
@@ -232,7 +336,7 @@ export function createPiToolsAgent(
         subagent: false,
         inheritCustomizations: false,
         excludeDefaultComponents: true,
-        tools: piToolsAgentNativeTools(options?.includeUpdateSteps),
+        tools: piToolsAgentNativeTools(includeUpdateSteps),
       };
       const legacyDefinition = {
         ...baseDefinition,
@@ -280,6 +384,7 @@ ${promptBody}
       }
       prepared = true;
       preparedSignature = nextSignature;
+      lastIncludeUpdateSteps = includeUpdateSteps;
     },
     async remove(): Promise<void> {
       prepared = false;

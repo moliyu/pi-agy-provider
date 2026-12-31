@@ -21,11 +21,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { ImageContent, JsonObject, TextContent } from "@earendil-works/pi-ai";
-import { EAGER_PI_BRIDGE_TOOLS } from "./pi-tools-agent.ts";
+import { getEagerPiBridgeTools } from "./pi-tools-agent.ts";
 import { WRAPPER_TOOL_NAME } from "./prompt.ts";
 import type { AgyToolMode } from "./tool-mode.ts";
 
-const EAGER_BRIDGE_TOOL_SET = new Set<string>(EAGER_PI_BRIDGE_TOOLS);
 /** Strictly read-only Pi tools safe for `agy 1.6.0` Auto mode `readOnlyHint` auto-approval. */
 const READ_ONLY_BRIDGE_TOOL_SET = new Set<string>([
   "pi__read",
@@ -151,6 +150,7 @@ function buildBridgeToolEntry(
   prefixedName: string,
   description: string,
   inputSchema: unknown,
+  eagerTools: ReadonlySet<string>,
   explicitAnnotations?: BridgeToolAnnotations,
 ): BridgeToolListEntry {
   const annotations = normalizeBridgeAnnotations(prefixedName, explicitAnnotations);
@@ -159,7 +159,7 @@ function buildBridgeToolEntry(
     description,
     inputSchema: sanitizeBridgeInputSchema(inputSchema),
     ...(annotations ? { annotations } : {}),
-    ...(EAGER_BRIDGE_TOOL_SET.has(prefixedName)
+    ...(eagerTools.has(prefixedName)
       ? { _meta: { "antigravity/alwaysLoad": true as const } }
       : {}),
   };
@@ -373,6 +373,7 @@ export class AgyPiBridge {
   }
 
   #buildToolCatalog(): BridgeToolListEntry[] {
+    const eagerTools = new Set<string>(getEagerPiBridgeTools());
     return [
       ...this.#tools
         .filter((tool) => !this.#dynamic.has(tool.name))
@@ -381,6 +382,7 @@ export class AgyPiBridge {
             `${BRIDGE_TOOL_PREFIX}${tool.name}`,
             tool.description || `pi tool "${tool.name}" bridged into agy by ${BRIDGE_SERVER_NAME}.`,
             tool.parameters,
+            eagerTools,
             tool.annotations,
           ),
         ),
@@ -389,6 +391,7 @@ export class AgyPiBridge {
           `${BRIDGE_TOOL_PREFIX}${name}`,
           definition.description,
           definition.parameters,
+          eagerTools,
           definition.annotations,
         ),
       ),

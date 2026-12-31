@@ -3,8 +3,9 @@ import { test } from "node:test";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { buildPiToolsTrajectoryMetadataFields } from "../lib/conversation-metadata.ts";
 import { createPrivateMcpConfig } from "../lib/mcp-config.ts";
-import { EAGER_PI_BRIDGE_TOOLS_CONFIG } from "../lib/pi-tools-agent.ts";
+import { createPiToolsAgent, getEagerPiBridgeToolsConfig } from "../lib/pi-tools-agent.ts";
 
 // The actual private workspace format is consumed by both native and Pi agy agents.
 test("private MCP configurations isolate credentials and clean up only their own directory", async (t) => {
@@ -26,7 +27,7 @@ test("private MCP configurations isolate credentials and clean up only their own
         url: "http://127.0.0.1:1234/mcp",
         serverUrl: "http://127.0.0.1:1234/mcp",
         headers: { "x-pi-bridge-token": "token-a" },
-        tools: EAGER_PI_BRIDGE_TOOLS_CONFIG,
+        tools: getEagerPiBridgeToolsConfig(),
       },
     },
   });
@@ -56,4 +57,45 @@ test("failed private configuration writes can remove a partially created directo
   await assert.rejects(config.write("http://127.0.0.1:1234/mcp", "token"));
   await config.remove();
   assert.deepEqual(await readdir(root), []);
+});
+
+test("private MCP config and trajectory metadata include configured extra eager bridge tools", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "agy-private-mcp-eager-"));
+  const piAgentDir = await mkdtemp(path.join(tmpdir(), "agy-private-mcp-pidir-"));
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const prevEnv = process.env.PI_ANTIGRAVITY_EAGER_BRIDGE_TOOLS;
+  t.after(async () => {
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    if (prevEnv === undefined) delete process.env.PI_ANTIGRAVITY_EAGER_BRIDGE_TOOLS;
+    else process.env.PI_ANTIGRAVITY_EAGER_BRIDGE_TOOLS = prevEnv;
+    await rm(root, { recursive: true, force: true });
+    await rm(piAgentDir, { recursive: true, force: true });
+  });
+
+  process.env.PI_CODING_AGENT_DIR = piAgentDir;
+  await writeFile(
+    path.join(piAgentDir, "settings.json"),
+    JSON.stringify({ antigravity: { eagerBridgeTools: ["ctx_reduce"] } }),
+  );
+  process.env.PI_ANTIGRAVITY_EAGER_BRIDGE_TOOLS = "pi__env_extra";
+
+  const config = createPrivateMcpConfig(root);
+  await config.write("http://127.0.0.1:1234/mcp", "tok-extra");
+  const written = JSON.parse(
+    await readFile(path.join(config.directory, ".agents", "mcp_config.json"), "utf8"),
+  );
+  assert.deepEqual(written.mcpServers[config.serverName].tools.pi__ctx_reduce, { eager: true });
+  assert.deepEqual(written.mcpServers[config.serverName].tools.pi__env_extra, { eager: true });
+
+  const agentRoot = path.join(config.directory, ".agents", "agents");
+  const agent = createPiToolsAgent(agentRoot);
+  await agent.prepare({
+    serverName: config.serverName,
+    url: "http://127.0.0.1:1234/mcp",
+    token: "tok-extra",
+  });
+  const metadata = buildPiToolsTrajectoryMetadataFields(agent.name, config.directory);
+  assert.equal(metadata.includes("pi__ctx_reduce"), true);
+  assert.equal(metadata.includes("pi__env_extra"), true);
 });

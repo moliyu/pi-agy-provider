@@ -21,7 +21,7 @@ import {
   type SweepPiToolsOptions,
 } from "./pi-tools-sweep.mjs";
 import { PI_TOOLS_AGENT_DESCRIPTION } from "./prompt.ts";
-import { EAGER_PI_BRIDGE_TOOLS, PI_TOOLS_AGENT_NATIVE_TOOLS } from "./pi-tools-agent.ts";
+import { getEagerPiBridgeTools, PI_TOOLS_AGENT_NATIVE_TOOLS } from "./pi-tools-agent.ts";
 import { removeIdsFromSummaryProto } from "./storage-hygiene.ts";
 import { collectSwarmMemberConversationIds } from "./swarm.ts";
 
@@ -1176,11 +1176,12 @@ export function buildPiToolsTrajectoryMetadataFields(
     "no_tool_call_check",
   ].map((checkName) => pbBytesField(5, Buffer.concat([pbBytesField(1, checkName), pbVarintField(2, 1)])));
 
+  const eagerBridgeTools = getEagerPiBridgeTools();
   const mcpServerFields = mcpServers.map((server) => {
     const headerFields = Object.entries(server.headers ?? {}).map(([key, val]) =>
       pbBytesField(9, Buffer.concat([pbBytesField(1, key), pbBytesField(2, String(val))])),
     );
-    const toolConfigFields = EAGER_PI_BRIDGE_TOOLS.map((toolName) =>
+    const toolConfigFields = eagerBridgeTools.map((toolName) =>
       pbBytesField(
         14,
         Buffer.concat([pbBytesField(1, toolName), pbBytesField(2, pbVarintField(2, 1))]),

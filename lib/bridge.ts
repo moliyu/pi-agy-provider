@@ -21,7 +21,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { ImageContent, JsonObject, TextContent } from "@earendil-works/pi-ai";
-import { getEagerPiBridgeTools } from "./pi-tools-agent.ts";
+import {
+  mergeEagerPiBridgeTools,
+  readConfiguredEagerBridgeToolsFromSettings,
+  readConfiguredEagerBridgeToolsFromSettingsAsync,
+  resolvePiAgentSettingsFile,
+} from "./pi-tools-agent.ts";
 import { WRAPPER_TOOL_NAME } from "./prompt.ts";
 import type { AgyToolMode } from "./tool-mode.ts";
 
@@ -39,7 +44,7 @@ export interface BridgeToolAnnotations {
   destructiveHint?: boolean;
 }
 
-interface BridgeToolListEntry {
+export interface BridgeToolListEntry {
   name: string;
   description: string;
   inputSchema: unknown;
@@ -292,8 +297,10 @@ export class AgyPiBridge {
   #toolSource: (() => BridgeToolDef[]) | undefined;
   /** Replaced wholesale on every skills refresh (activate_skill, or empty). */
   #dynamic = new Map<string, DynamicTool>();
+  #catalog: BridgeToolListEntry[] = [];
   #catalogDigest = createHash("sha256").update("[]").digest("hex");
   #catalogRevision = 0;
+  #settingsEagerSnapshot: { settingsFile: string; tools: readonly string[] } | undefined;
   readonly #progressKeepaliveMs: number;
 
   constructor(
@@ -354,6 +361,22 @@ export class AgyPiBridge {
     return this.#catalogRevision;
   }
 
+  /** Return the current cached MCP `tools/list` catalog snapshot. */
+  getToolCatalog(): readonly BridgeToolListEntry[] {
+    return this.#catalog;
+  }
+
+  /**
+   * Asynchronously reload eager bridge tools from `settings.json` so hot-path
+   * catalog refreshes and `tools/list` requests never perform synchronous file I/O.
+   */
+  async refreshEagerTools(): Promise<boolean> {
+    const settingsFile = resolvePiAgentSettingsFile();
+    const tools = await readConfiguredEagerBridgeToolsFromSettingsAsync(settingsFile);
+    this.#settingsEagerSnapshot = { settingsFile, tools };
+    return this.#updateCatalogRevision();
+  }
+
   /**
    * Replace the dynamic tool set (used for `pi__activate_skill`, handled
    * in-process without a pi toolUse round-trip). The whole set is swapped
@@ -372,8 +395,24 @@ export class AgyPiBridge {
     this.#updateCatalogRevision();
   }
 
+  #resolveEagerTools(): Set<string> {
+    const settingsFile = resolvePiAgentSettingsFile();
+    if (!this.#settingsEagerSnapshot || this.#settingsEagerSnapshot.settingsFile !== settingsFile) {
+      this.#settingsEagerSnapshot = {
+        settingsFile,
+        tools: readConfiguredEagerBridgeToolsFromSettings(settingsFile),
+      };
+    }
+    return new Set<string>(
+      mergeEagerPiBridgeTools(
+        this.#settingsEagerSnapshot.tools,
+        process.env.PI_ANTIGRAVITY_EAGER_BRIDGE_TOOLS,
+      ),
+    );
+  }
+
   #buildToolCatalog(): BridgeToolListEntry[] {
-    const eagerTools = new Set<string>(getEagerPiBridgeTools());
+    const eagerTools = this.#resolveEagerTools();
     return [
       ...this.#tools
         .filter((tool) => !this.#dynamic.has(tool.name))
@@ -400,6 +439,7 @@ export class AgyPiBridge {
 
   #updateCatalogRevision(): boolean {
     const catalog = this.#buildToolCatalog();
+    this.#catalog = catalog;
     const digest = createHash("sha256").update(canonicalJson(catalog)).digest("hex");
     if (digest === this.#catalogDigest) return false;
     this.#catalogDigest = digest;
@@ -419,8 +459,10 @@ export class AgyPiBridge {
     return this.#pending.size;
   }
 
-  start(): Promise<void> {
-    if (this.#server) return Promise.resolve();
+  async start(): Promise<void> {
+    if (this.#server) return;
+    await this.refreshEagerTools();
+    if (this.#server) return;
     const server = createServer((req, res) => this.#handleHttp(req, res));
     server.maxConnections = 64;
     this.#server = server;
@@ -628,7 +670,7 @@ export class AgyPiBridge {
         return {
           ...base,
           result: {
-            tools: this.#buildToolCatalog(),
+            tools: this.#catalog,
           },
         };
       }

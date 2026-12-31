@@ -67,6 +67,10 @@ function resolvePiAgentDir(env: NodeJS.ProcessEnv = process.env): string {
   return raw;
 }
 
+export function resolvePiAgentSettingsFile(env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(resolvePiAgentDir(env), "settings.json");
+}
+
 function normalizeEagerBridgeToolName(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim();
@@ -78,21 +82,34 @@ function normalizeEagerBridgeToolName(raw: unknown): string | undefined {
   return `${BRIDGE_TOOL_PREFIX}${bare}`;
 }
 
-function readConfiguredEagerBridgeToolsFromSettings(settingsFile: string): string[] {
+function parseConfiguredEagerBridgeToolsFromSettingsText(text: string): string[] {
+  const parsed: unknown = JSON.parse(text.replace(/^\uFEFF/, ""));
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return [];
+  const antigravity = (parsed as Record<string, unknown>).antigravity;
+  if (!antigravity || typeof antigravity !== "object" || Array.isArray(antigravity)) return [];
+  const rawList = (antigravity as Record<string, unknown>).eagerBridgeTools;
+  if (!Array.isArray(rawList)) return [];
+  const out: string[] = [];
+  for (const item of rawList) {
+    const normalized = normalizeEagerBridgeToolName(item);
+    if (normalized) out.push(normalized);
+  }
+  return out;
+}
+
+export function readConfiguredEagerBridgeToolsFromSettings(settingsFile: string): string[] {
   try {
-    const text = readFileSync(settingsFile, "utf8").replace(/^\uFEFF/, "");
-    const parsed: unknown = JSON.parse(text);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return [];
-    const antigravity = (parsed as Record<string, unknown>).antigravity;
-    if (!antigravity || typeof antigravity !== "object" || Array.isArray(antigravity)) return [];
-    const rawList = (antigravity as Record<string, unknown>).eagerBridgeTools;
-    if (!Array.isArray(rawList)) return [];
-    const out: string[] = [];
-    for (const item of rawList) {
-      const normalized = normalizeEagerBridgeToolName(item);
-      if (normalized) out.push(normalized);
-    }
-    return out;
+    return parseConfiguredEagerBridgeToolsFromSettingsText(readFileSync(settingsFile, "utf8"));
+  } catch {
+    return [];
+  }
+}
+
+export async function readConfiguredEagerBridgeToolsFromSettingsAsync(
+  settingsFile: string,
+): Promise<string[]> {
+  try {
+    return parseConfiguredEagerBridgeToolsFromSettingsText(await readFile(settingsFile, "utf8"));
   } catch {
     return [];
   }
@@ -106,6 +123,22 @@ function parseEagerBridgeToolsEnv(raw: string | undefined): string[] {
     if (normalized) out.push(normalized);
   }
   return out;
+}
+
+/** Combine default eager Pi bridge tools with normalized settings and env overrides. */
+export function mergeEagerPiBridgeTools(
+  settingsTools: readonly string[],
+  envRaw: string | undefined,
+): string[] {
+  const seen = new Set<string>(EAGER_PI_BRIDGE_TOOLS);
+  const result: string[] = [...EAGER_PI_BRIDGE_TOOLS];
+  const extras = [...settingsTools, ...parseEagerBridgeToolsEnv(envRaw)];
+  for (const toolName of extras) {
+    if (seen.has(toolName)) continue;
+    seen.add(toolName);
+    result.push(toolName);
+  }
+  return result;
 }
 
 export interface EagerPiBridgeToolsOptions {
@@ -122,19 +155,23 @@ export interface EagerPiBridgeToolsOptions {
  */
 export function getEagerPiBridgeTools(options?: EagerPiBridgeToolsOptions): string[] {
   const env = options?.env ?? process.env;
-  const settingsFile = options?.settingsFile ?? path.join(resolvePiAgentDir(env), "settings.json");
-  const seen = new Set<string>(EAGER_PI_BRIDGE_TOOLS);
-  const result: string[] = [...EAGER_PI_BRIDGE_TOOLS];
-  const extras = [
-    ...readConfiguredEagerBridgeToolsFromSettings(settingsFile),
-    ...parseEagerBridgeToolsEnv(env.PI_ANTIGRAVITY_EAGER_BRIDGE_TOOLS),
-  ];
-  for (const toolName of extras) {
-    if (seen.has(toolName)) continue;
-    seen.add(toolName);
-    result.push(toolName);
-  }
-  return result;
+  const settingsFile = options?.settingsFile ?? resolvePiAgentSettingsFile(env);
+  return mergeEagerPiBridgeTools(
+    readConfiguredEagerBridgeToolsFromSettings(settingsFile),
+    env.PI_ANTIGRAVITY_EAGER_BRIDGE_TOOLS,
+  );
+}
+
+/** Asynchronous variant of `getEagerPiBridgeTools()` using non-blocking `settings.json` I/O. */
+export async function getEagerPiBridgeToolsAsync(
+  options?: EagerPiBridgeToolsOptions,
+): Promise<string[]> {
+  const env = options?.env ?? process.env;
+  const settingsFile = options?.settingsFile ?? resolvePiAgentSettingsFile(env);
+  return mergeEagerPiBridgeTools(
+    await readConfiguredEagerBridgeToolsFromSettingsAsync(settingsFile),
+    env.PI_ANTIGRAVITY_EAGER_BRIDGE_TOOLS,
+  );
 }
 
 /** Map `getEagerPiBridgeTools()` to the `{ [toolName]: { eager: true } }` config object. */
@@ -143,6 +180,18 @@ export function getEagerPiBridgeToolsConfig(
 ): Record<string, { eager: true }> {
   return Object.fromEntries(
     getEagerPiBridgeTools(options).map((toolName) => [toolName, { eager: true as const }]),
+  );
+}
+
+/** Asynchronous variant of `getEagerPiBridgeToolsConfig()`. */
+export async function getEagerPiBridgeToolsConfigAsync(
+  options?: EagerPiBridgeToolsOptions,
+): Promise<Record<string, { eager: true }>> {
+  return Object.fromEntries(
+    (await getEagerPiBridgeToolsAsync(options)).map((toolName) => [
+      toolName,
+      { eager: true as const },
+    ]),
   );
 }
 
@@ -171,7 +220,7 @@ export function createPiToolsAgent(
       options?: { includeUpdateSteps?: boolean },
     ): Promise<void> {
       const includeUpdateSteps = Boolean(options?.includeUpdateSteps);
-      const eagerToolsConfig = getEagerPiBridgeToolsConfig();
+      const eagerToolsConfig = await getEagerPiBridgeToolsConfigAsync();
       const nextSignature = `${bridge.serverName}\0${bridge.url}\0${bridge.token}\0${includeUpdateSteps ? "1" : "0"}\0${Object.keys(eagerToolsConfig).join(",")}`;
       if (prepared && preparedSignature === nextSignature) return;
       prepared = false;

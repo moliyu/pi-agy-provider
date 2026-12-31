@@ -187,3 +187,63 @@ test("AgyPiBridge tools/list dynamically marks configured extra eager bridge too
   assert.deepEqual(toolsAfterDrop.get("pi__ctx_reduce")?._meta, { "antigravity/alwaysLoad": true });
   assert.equal(toolsAfterDrop.get("pi__env_tool")?._meta, undefined);
 });
+
+test("AgyPiBridge avoids synchronous settings.json reads on hot-path refreshes and updates catalog on refreshEagerTools", async (t) => {
+  const piAgentDir = await mkdtemp(path.join(tmpdir(), "agy-eager-cache-dir-"));
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const prevEnv = process.env.PI_ANTIGRAVITY_EAGER_BRIDGE_TOOLS;
+  t.after(async () => {
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    if (prevEnv === undefined) delete process.env.PI_ANTIGRAVITY_EAGER_BRIDGE_TOOLS;
+    else process.env.PI_ANTIGRAVITY_EAGER_BRIDGE_TOOLS = prevEnv;
+    await rm(piAgentDir, { recursive: true, force: true });
+  });
+
+  process.env.PI_CODING_AGENT_DIR = piAgentDir;
+  delete process.env.PI_ANTIGRAVITY_EAGER_BRIDGE_TOOLS;
+  const settingsFile = path.join(piAgentDir, "settings.json");
+  await writeFile(
+    settingsFile,
+    JSON.stringify({ antigravity: { eagerBridgeTools: ["ctx_reduce"] } }),
+  );
+
+  const bridge = new AgyPiBridge("pi-eager-cache-bridge");
+  bridge.setToolSource(() => [
+    { name: "read", description: "Read", parameters: { type: "object", properties: {} } },
+    { name: "ctx_reduce", description: "Reduce", parameters: { type: "object", properties: {} } },
+    { name: "ctx_search", description: "Search", parameters: { type: "object", properties: {} } },
+    { name: "env_tool", description: "Env", parameters: { type: "object", properties: {} } },
+  ]);
+
+  await bridge.refreshEagerTools();
+  bridge.refreshTools();
+  const revInitial = bridge.catalogRevision;
+  const catalogByName = () => new Map(bridge.getToolCatalog().map((tool) => [tool.name, tool]));
+
+  assert.deepEqual(catalogByName().get("pi__ctx_reduce")?._meta, { "antigravity/alwaysLoad": true });
+  assert.equal(catalogByName().get("pi__ctx_search")?._meta, undefined);
+
+  // Overwriting settings.json on disk must not be re-read synchronously by hot-path refreshTools().
+  await writeFile(
+    settingsFile,
+    JSON.stringify({ antigravity: { eagerBridgeTools: ["ctx_search"] } }),
+  );
+  assert.equal(bridge.refreshTools(), false);
+  assert.equal(bridge.catalogRevision, revInitial);
+  assert.deepEqual(catalogByName().get("pi__ctx_reduce")?._meta, { "antigravity/alwaysLoad": true });
+  assert.equal(catalogByName().get("pi__ctx_search")?._meta, undefined);
+
+  // In-memory env overrides still take effect on refreshTools() without disk I/O.
+  process.env.PI_ANTIGRAVITY_EAGER_BRIDGE_TOOLS = "env_tool";
+  assert.equal(bridge.refreshTools(), true);
+  assert.equal(bridge.catalogRevision, revInitial + 1);
+  assert.deepEqual(catalogByName().get("pi__env_tool")?._meta, { "antigravity/alwaysLoad": true });
+
+  // Async refreshEagerTools() picks up the updated settings.json and bumps catalogRevision.
+  assert.equal(await bridge.refreshEagerTools(), true);
+  assert.equal(bridge.catalogRevision, revInitial + 2);
+  assert.equal(catalogByName().get("pi__ctx_reduce")?._meta, undefined);
+  assert.deepEqual(catalogByName().get("pi__ctx_search")?._meta, { "antigravity/alwaysLoad": true });
+  assert.deepEqual(catalogByName().get("pi__env_tool")?._meta, { "antigravity/alwaysLoad": true });
+});
